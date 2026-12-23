@@ -24,8 +24,8 @@ The desktop app is configured for KDE Plasma on Wayland and the Anime Chess layo
 3. Clone this repository and build the Rust backend.
 
    ```sh
-   git clone https://github.com/Lufiisgreat/chust-control.git
-   cd chust-control
+   git clone https://github.com/Lufiisgreat/kils-lacb4u.git
+   cd kils-lacb4u
    cargo build --release
    ```
 
