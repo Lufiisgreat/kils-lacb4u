@@ -28,7 +28,7 @@ plugin, ImageMagick, Tesseract, and
 `~/.local/bin/kwin-mcp-cli`.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/Lufiisgreat/kils-lacb4u/main/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/Lufiisgreat/kils-lacb4u/refs/heads/main/install.sh | bash
 ```
 
 The installer runs as your regular user. It builds the app, downloads the
