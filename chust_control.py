@@ -33,6 +33,7 @@ from chust_shortcuts import HudShortcuts
 from chust_visuals import ACCENT, LIVE, NEUTRAL, STYLE, OPENING, PositionBoard
 
 
+APP_NAME = "Kil’s LACB4U"
 ROOT = Path(__file__).resolve().parent
 LAUNCHER = ROOT / "run_bot_forever.sh"
 APP_ICON = ROOT / "chust-icon.png"
@@ -139,7 +140,7 @@ class DesktopHud:
 class ChustControl(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
-        self.setWindowTitle("Chust Control")
+        self.setWindowTitle(APP_NAME)
         self.setMinimumSize(790, 625)
         self.resize(1040, 740)
         self.setStyleSheet(STYLE)
@@ -200,7 +201,7 @@ class ChustControl(QMainWindow):
         icon = QLabel()
         icon.setPixmap(QIcon(str(APP_ICON)).pixmap(36, 36))
         header.addWidget(icon)
-        title = QLabel("Chust Control")
+        title = QLabel(APP_NAME)
         title.setFont(QFont("Inter", 16, QFont.Weight.DemiBold))
         header.addWidget(title)
         header.addStretch()
@@ -782,8 +783,8 @@ def run_desktop_hud() -> int:
 
 def main() -> int:
     app = QApplication(sys.argv)
-    app.setApplicationName("Chust Control")
-    app.setDesktopFileName("chust-control")
+    app.setApplicationName(APP_NAME)
+    app.setDesktopFileName(os.environ.get("LACB4U_DESKTOP_ID", "chust-control"))
     app.setWindowIcon(QIcon(str(APP_ICON)))
     app.setStyle("Fusion")
     app.setFont(QFont("Inter", 10))

@@ -46,6 +46,7 @@ case "${1:-}" in
         ;;
     '')
         if [[ ${0##*/} == "$app_id" ]]; then
+            export LACB4U_DESKTOP_ID="$app_id"
             exec python3 "$app_dir/chust_control.py"
         fi
         ;;

@@ -195,7 +195,7 @@ Window {
             spacing: 8
 
             Text {
-                text: "●  Chust"
+                text: "●  Kil’s LACB4U"
                 color: "#b4dfa2"
                 font.pixelSize: 11
                 font.bold: true
