@@ -12,6 +12,7 @@ imageproc = "0.25.0"
 ndarray = "0.17.2"
 xcap = "0.4.0"
 ort = { version = "2.0.0-rc.9", features = ["download-binaries"] }
+cozy-chess = "0.3.4"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 wayland-client = "0.31.7"

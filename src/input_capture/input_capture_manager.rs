@@ -168,9 +168,11 @@ impl CustomInputCapture {
 
         if return_output {
             let output = process.wait_with_output()?;
+            anyhow::ensure!(output.status.success(), "Screenshot command failed ({})", output.status);
             Ok(Some(output.stdout))
         } else {
-            process.wait()?;
+            let status = process.wait()?;
+            anyhow::ensure!(status.success(), "Click command failed ({status})");
             Ok(None)
         }
     }

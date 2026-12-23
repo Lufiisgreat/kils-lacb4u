@@ -128,6 +128,7 @@ impl ChessDetection {
         let half_cell_size = cell_size as f32 / 2.0;
 
         let mut board = [[' '; 8]; 8];
+        let mut confidence_by_square = [[0.0; 8]; 8];
 
         for detection in filtered_output {
             let (x, y) = (
@@ -143,10 +144,14 @@ impl ChessDetection {
             }
 
             if let Some(&piece) = PIECE_MAP.get(detection[5] as usize) {
-                if white_pov {
-                    board[y_location - 1][x_location - 1] = piece;
+                let (rank, file) = if white_pov {
+                    (y_location - 1, x_location - 1)
                 } else {
-                    board[8 - y_location][8 - x_location] = piece;
+                    (8 - y_location, 8 - x_location)
+                };
+                if detection[4] > confidence_by_square[rank][file] {
+                    board[rank][file] = piece;
+                    confidence_by_square[rank][file] = detection[4];
                 }
             }
         }

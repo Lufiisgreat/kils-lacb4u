@@ -40,6 +40,30 @@ cargo build --release --features embed_model
 
 Make sure the model is downloaded and placed in the Chust directory before building.
 
+## Chust Control on KDE Plasma
+
+This version adds the Chust Control desktop app, a move review panel, and a
+Wayland overlay. Auto mode plays moves, and Guide mode shows an arrow and
+tactical hints while you play.
+
+The desktop launcher is configured for KDE Plasma on Wayland and the Anime
+Chess layout in Sober. It requires Python with PySide6 and PyGObject, a Qt 6
+KDE LayerShell plugin, ImageMagick, Tesseract with English data, and
+`kwin-mcp-cli` at `~/.local/bin/kwin-mcp-cli`.
+
+Build the Rust executable as above and place the model at
+`chess_detection.onnx`, English OCR data at `eng.traineddata`, and the
+Stockfish executable at `stockfish/stockfish-linux-x86-64-universal`.
+Install the XDo library for the Rust build if your distribution requires it.
+Then run:
+
+```sh
+python3 chust_control.py
+```
+
+After approving KDE's global shortcut prompt, press **Ctrl+Shift+K** to
+start or stop the selected mode while the app is open.
+
 ## Usage
 
 Chust provides two primary commands:
@@ -103,7 +127,7 @@ chust play --castle-w --castle-b
 
 # Known Issues
 
-* **Promotion is not automatic**: If a pawn reaches the last rank, you will need to manually promote it.
+* **Promotion**: Chust selects the engine's piece when it recognizes the four-option picker on the destination file. If the picker looks different, select the piece in the game and Chust will resume once it sees the promoted board.
 * **False move detection**: Sometimes Chust may think that the opponent has moved when they actually haven't. If this happpens to you, you may need to adjust `--screenshot-delay` and you may need to add `--recheck-after-change`.
 * **Model failure**: The model isn't perfect and it may fail in some cases but that rarely happens.
 

@@ -1,9 +1,12 @@
 mod arg_parser;
+mod board_rules;
 mod chess_detection;
 mod drawing;
 mod input_capture;
+mod move_review;
 mod play;
 mod process;
+mod promotion;
 mod stockfish;
 use anyhow::{Context, Result};
 use arg_parser::Args;
@@ -25,7 +28,9 @@ fn main() -> Result<()> {
             screenshot_delay,
             ref stockfish_path,
             stockfish_depth,
+            stockfish_move_time_ms,
             recheck_after_change,
+            play_initial_position,
             move_delay
         } => {
             let input_capture = input_capture::input_capture_manager::create_input_capture(
@@ -38,8 +43,10 @@ fn main() -> Result<()> {
             play(
                 screenshot_delay,
                 stockfish_depth,
+                stockfish_move_time_ms,
                 stockfish,
                 recheck_after_change,
+                play_initial_position,
                 move_delay,
                 &args,
                 &mut chess_detector,

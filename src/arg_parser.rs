@@ -110,6 +110,10 @@ pub enum Commands {
         #[arg(long, default_value_t = 10)]
         stockfish_depth: u32,
 
+        /// Limit the engine's move search time in milliseconds.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        stockfish_move_time_ms: Option<u32>,
+
         /// Ensures board stability before confirming a move by rechecking after detecting a change.
         /// When a new position is detected, we wait briefly and verify that the board state remains consistent
         /// before proceeding. This helps prevent false positives caused by animations, lag, or partial updates.
@@ -119,6 +123,10 @@ pub enum Commands {
         /// Default: false.
         #[arg(long, default_value_t = false)]
         recheck_after_change: bool,
+
+        /// Make a move immediately from the stable position detected at startup.
+        #[arg(long, default_value_t = false)]
+        play_initial_position: bool,
 
         /// Specifies the delay (in seconds) between selecting a piece and clicking its destination.
         /// This simulates a more human-like interaction with the board.
