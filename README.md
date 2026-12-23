@@ -1,144 +1,58 @@
-# Chust
+# Kil’s LACB4U
 
-> Based on [Chust](https://github.com/Zai-Kun/chust), the original Rust chessboard detection and gameplay project by [Zai (Zai-Kun)](https://github.com/Zai-Kun). This version builds on Zai’s work with a KDE desktop app, move review, and Guide mode.
+**Local Automated Chess Bot for You**
 
-**Chust** is a Rust-based tool that leverages machine learning to detect chessboards and pieces from images. It can extract Forsyth-Edwards Notation (FEN) from a chessboard image, mark detected pieces, and even play a game of chess for you as a bot.
+*Sees your board. Plays chess for you.*
 
+LACB4U reads the chessboard on your screen and uses Stockfish to choose a move. You can let it play the move or follow its suggestions yourself.
 
-https://github.com/user-attachments/assets/05ea390d-cef0-47d6-ab40-e832f84fa61c
+> Built on [Chust](https://github.com/Zai-Kun/chust), the original Rust chessboard detection and gameplay project by [Zai (Zai-Kun)](https://github.com/Zai-Kun).
 
-![screenshot](https://github.com/user-attachments/assets/0cb00ed8-971e-48c8-a6a7-4158c866ccae)
+## What it does
 
+- **Auto** plays Stockfish’s chosen move on the game board and shows tactical comments in the overlay.
+- **Guide** draws an arrow from the piece to its destination. It calls out tactics such as forks, pins, and forced mates while you make the moves.
+- **Move review** rates moves from both sides. Select a move in the dashboard to inspect its board position.
+- **Engine settings** offer four strength presets and an optional preference for sound sacrifices close to Stockfish’s best move.
 
-## Features
+## Set up on KDE Plasma
 
-- **Bot Gameplay** - A chess bot; plays chess automatically for you.
-- **Chessboard and Piece Detection** - Extracts the position of chess pieces from an image.
-- **FEN Generation** - Converts detected chessboard positions into FEN notation.
-- **Visual Marking** - Highlights detected pieces for verification.
-- **Refined Search Mode** - Enhances accuracy by performing a secondary detection on a cropped chessboard.
+The desktop app is configured for KDE Plasma on Wayland and the Anime Chess layout in Sober.
 
-## Installation
+1. Install Rust and Cargo, the XDo development library, Python with PySide6 and PyGObject, the Qt 6 KDE LayerShell plugin, ImageMagick, and Tesseract.
+2. Install [kwin-mcp](https://github.com/isac322/kwin-mcp) and ensure its CLI is at `~/.local/bin/kwin-mcp-cli`.
+3. Clone this repository and build the Rust backend.
 
-### Prebuilt Binaries
-You can find prebuilt binaries for Windows (thanks to [@SenZmaKi](https://github.com/SenZmaKi)) and Linux on the [Releases](https://github.com/Zai-Kun/chust/releases) page. For macOS and other platforms, you will need to compile Chust manually.
+   ```sh
+   git clone https://github.com/Lufiisgreat/chust-control.git
+   cd chust-control
+   cargo build --release
+   ```
 
-### Compiling from Source
-Ensure you have Rust and Cargo installed. On Windows, you also need [Visual Studio 2022 (≥ 17.11)](https://visualstudio.microsoft.com/) installed.
+4. Place these runtime files relative to the repository root.
 
-```sh
-git clone https://github.com/Zai-Kun/chust && cd chust
-cargo build --release
-```
+   | File | Source |
+   | --- | --- |
+   | `chess_detection.onnx` | [Zai’s chess piece detection releases](https://github.com/Zai-Kun/2d-chess-pieces-detection/releases) |
+   | `eng.traineddata` | [Tesseract English OCR data](https://github.com/tesseract-ocr/tessdata/blob/main/eng.traineddata) |
+   | `stockfish/stockfish-linux-x86-64-universal` | [Stockfish downloads](https://stockfishchess.org/download/) |
 
-The compiled binary will be available in the `./target/release` folder.
+5. Open the desktop app.
 
-#### Optional: Embedding the Model
-To embed the machine learning model directly into Chust, use:
+   ```sh
+   python3 chust_control.py
+   ```
 
-```sh
-cargo build --release --features embed_model
-```
+## Start a session
 
-Make sure the model is downloaded and placed in the Chust directory before building.
+Open a supported board in Sober. In the desktop app, select **Auto** or **Guide**, choose a Stockfish preset, and press **Start**. Approve KDE’s global shortcut prompt to use **Ctrl+Shift+K** to start or stop the selected mode while the app is open. The **Hide HUD** and **Hide history** controls let you control how much of the overlay you see.
 
-## Chust Control on KDE Plasma
+If detection stalls, check **Activity** for the latest board or turn reading. Start from the opening when using custom piece colors so the app can track which side owns each piece. If Auto cannot recognize a promotion picker, select the piece in the game to let it resume.
 
-This version adds the Chust Control desktop app, a move review panel, and a
-Wayland overlay. Auto mode plays moves, and Guide mode shows an arrow and
-tactical hints while you play.
+## Credits and license
 
-The desktop launcher is configured for KDE Plasma on Wayland and the Anime
-Chess layout in Sober. It requires Python with PySide6 and PyGObject, a Qt 6
-KDE LayerShell plugin, ImageMagick, Tesseract with English data, and
-`kwin-mcp-cli` at `~/.local/bin/kwin-mcp-cli`.
+- [Zai (Zai-Kun)](https://github.com/Zai-Kun) created Chust and the [chess piece detection model](https://github.com/Zai-Kun/2d-chess-pieces-detection).
+- [Stockfish](https://stockfishchess.org/) powers move selection and review.
+- Chess.com provides the [move classification icons](assets/move-ratings/SOURCE.md).
 
-Build the Rust executable as above and place the model at
-`chess_detection.onnx`, English OCR data at `eng.traineddata`, and the
-Stockfish executable at `stockfish/stockfish-linux-x86-64-universal`.
-Install the XDo library for the Rust build if your distribution requires it.
-Then run:
-
-```sh
-python3 chust_control.py
-```
-
-After approving KDE's global shortcut prompt, press **Ctrl+Shift+K** to
-start or stop the selected mode while the app is open.
-
-## Usage
-
-Chust provides two primary commands:
-- `process` - Analyze an image for chessboard detection and FEN extraction.
-- `play` - Play a game of chess automatically.
-
-### Requirements
-
-#### Machine Learning Model
-*Not needed if compiled with `embed_model`. If using a prebuilt binary, this is required.*
-
-Download the ONNX model from the [2D Chess Pieces Detection](https://github.com/Zai-Kun/2d-chess-pieces-detection/releases) page. Ensure it is saved as `chess_detection.onnx` in the same directory as Chust or specify its path with `--model-path`.
-
-#### Stockfish Engine (Optional, for `play` command)
-Stockfish is required for Chust to play chess as a bot.
-
-- Download from [Stockfish Chess](https://stockfishchess.org/download/).
-- On Arch Linux, install via `yay -S stockfish`.
-
-### Commands & Examples
-
-#### Play a Game as a Bot
-
-```sh
-chust play
-```
-
-##### Options:
-- `--castle-w` - Enable castling for white.
-- `--castle-b` - Enable castling for black.
-- `--pov` - Choose to play as black (`b`) or white (`w`).
-- `--stockfish-path` - Path to the Stockfish engine executable.
-- `--stockfish-depth` - Depth for Stockfish analysis.
-- `--model-path` - Path to the machine learning model.
-
-##### Platform-Specific Customization:
-If Chust does not support automatic screen capturing and clicking on your OS, you can specify custom commands:
-
-- `--screenshot-command` - Command that outputs a screenshot to stdout for Chust to process.
-- `--click-command` - Command to simulate a mouse click at coordinates `{x}` and `{y}`.
-
-For more details:
-```sh
-chust play --help
-```
-
-#### Example: Play Blitz
-```sh
-chust play --pov w --screenshot-delay=0.3 --stockfish-depth=10
-```
-
-#### Example: Normal Game with Animation Lag
-```sh
-chust play --pov w --screenshot-delay=0.4 --stockfish-depth=20 --recheck-after-change
-```
-
-#### Example: Enable Castling
-```sh
-chust play --castle-w --castle-b
-```
-
-# Known Issues
-
-* **Promotion**: Chust selects the engine's piece when it recognizes the four-option picker on the destination file. If the picker looks different, select the piece in the game and Chust will resume once it sees the promoted board.
-* **False move detection**: Sometimes Chust may think that the opponent has moved when they actually haven't. If this happpens to you, you may need to adjust `--screenshot-delay` and you may need to add `--recheck-after-change`.
-* **Model failure**: The model isn't perfect and it may fail in some cases but that rarely happens.
-
-## License
-This project is licensed under the MIT License.
-
-## Contributing
-Contributions are welcome! Feel free to open issues and submit pull requests.
-
----
-
-*Made with ❤️ in Rust by Zai.*
+The upstream Chust project is documented as MIT licensed.
