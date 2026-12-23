@@ -56,6 +56,7 @@ If detection stalls, check **Activity** for the latest board or turn reading. St
 ## Credits and license
 
 - [Zai (Zai-Kun)](https://github.com/Zai-Kun) created Chust and the [chess piece detection model](https://github.com/Zai-Kun/2d-chess-pieces-detection).
+- [isac322 and the kwin-mcp contributors](https://github.com/isac322/kwin-mcp) built the KWin bridge that provides screen capture and desktop input on KDE Wayland.
 - [Stockfish](https://stockfishchess.org/) powers move selection and review.
 - Chess.com provides the [move classification icons](assets/move-ratings/SOURCE.md).
 

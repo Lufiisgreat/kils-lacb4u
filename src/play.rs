@@ -286,7 +286,7 @@ pub fn play(
             });
             (primary, candidates)
         });
-        let (best_move, mate) = primary?;
+        let crate::stockfish::BestMove { notation: best_move, mate, reply } = primary?;
         let alternative = candidates.filter(|_| mate.is_none()).and_then(|result| {
             result
                 .and_then(|lines| move_review::brilliant_choice(&engine_fen, &best_move, &lines))
@@ -314,13 +314,12 @@ pub fn play(
         let comment = if brilliant {
             "BRILLIANT MOVE".to_owned()
         } else {
-            move_comment(&fen, &after, &best_move, mate).unwrap_or_default()
+            move_comment(&fen, &after, &best_move, mate, reply.as_deref()).unwrap_or_default()
         };
         if guide {
             println!("Guide comment: {comment}");
-            show_guide(&frame, &best_move, is_white_pov)?;
             let (played, result, reply) = wait_for_manual_move(
-                &fen, &best_move, is_white_pov, &mut input_capture,
+                &frame, &fen, &best_move, is_white_pov, &mut input_capture,
                 chess_detector, &detection_level, screenshot_delay,
             )?;
             println!("Playing move: {move_id} {} -> {}", &played[..2], &played[2..]);
@@ -350,7 +349,7 @@ pub fn play(
             let actual_comment = if played == best_move {
                 comment
             } else {
-                move_comment(&fen, &promoted_board, &played, None).unwrap_or_default()
+                move_comment(&fen, &promoted_board, &played, None, None).unwrap_or_default()
             };
             println!("Move comment: {move_id} {actual_comment}");
             current_board = placement(&promoted_board).to_owned();
@@ -863,8 +862,14 @@ fn read_board(
     Ok((fen, detection))
 }
 
-fn move_comment(before: &str, after: &str, notation: &str, mate: Option<u32>) -> Result<String> {
-    use cozy_chess::{GameStatus, Piece};
+fn move_comment(
+    before: &str,
+    after: &str,
+    notation: &str,
+    mate: Option<u32>,
+    reply: Option<&str>,
+) -> Result<String> {
+    use cozy_chess::{GameStatus, Piece, Rank};
 
     let result = board_rules::parse(after)?;
     if result.status() == GameStatus::Won {
@@ -873,51 +878,100 @@ fn move_comment(before: &str, after: &str, notation: &str, mate: Option<u32>) ->
     if let Some(distance) = mate.filter(|&n| n >= 2) {
         return Ok(format!("CHECKMATE in {distance}"));
     }
-    if notation.len() == 5 {
-        return Ok(format!("Promote to {}", piece_name(notation.as_bytes()[4] as char)));
-    }
-    if result.checkers().len() > 1 {
-        return Ok("Double check".into());
+    if result.checkers().is_empty() && !result.generate_moves(|_| true) {
+        return Ok("Stalemate · Draw".into());
     }
     let board = board_rules::parse(before)?;
     let played = cozy_chess::util::parse_uci_move(&board, notation)
         .map_err(|_| anyhow::anyhow!("Invalid guide move"))?;
     let piece = board.piece_on(played.from).context("Missing guide piece")?;
-    // Cozy Chess represents castling as a king move onto its own rook.
-    let castle = piece == Piece::King && board.color_on(played.to) == Some(board.side_to_move());
-    if castle {
-        return Ok(if result.checkers().is_empty() { "Castle" } else { "Castle with check" }.into());
-    }
     let to = played.to;
+    let us = board.side_to_move();
     let enemy = result.side_to_move();
-    let occupied = result.occupied();
-    let attacks = match piece {
-        Piece::Pawn => cozy_chess::get_pawn_attacks(to, board.side_to_move()),
-        Piece::Knight => cozy_chess::get_knight_moves(to),
-        Piece::Bishop => cozy_chess::get_bishop_moves(to, occupied),
-        Piece::Rook => cozy_chess::get_rook_moves(to, occupied),
-        Piece::Queen => cozy_chess::get_rook_moves(to, occupied)
-            | cozy_chess::get_bishop_moves(to, occupied),
-        Piece::King => cozy_chess::get_king_moves(to),
-    };
-    let targets = attacks & result.colors(enemy) & !result.pieces(Piece::Pawn);
     let checking = !result.checkers().is_empty();
-    if checking && !result.checkers().has(to) {
-        return Ok("Discovered check".into());
+    let captured = board.piece_on(to).filter(|_| board.color_on(to) == Some(enemy));
+
+    if let Some(role) = notation.as_bytes().get(4) {
+        let name = piece_name(*role as char);
+        return Ok(if checking {
+            format!("Promote to {name} with check")
+        } else {
+            format!("Promote to {name}")
+        });
     }
-    if board.piece_on(to) == Some(Piece::Queen) {
+    // Cozy Chess represents castling as a king move onto its own rook.
+    if piece == Piece::King && board.color_on(to) == Some(us) {
+        let wing = if to.file() > played.from.file() { "kingside" } else { "queenside" };
+        return Ok(format!("Castle {wing}{}", if checking { " with check" } else { "" }));
+    }
+
+    let occupied = result.occupied();
+    let attacks = piece_attacks(piece, to, occupied, us);
+    let targets = attacks & result.colors(enemy) & !result.pieces(Piece::Pawn);
+    if piece == Piece::Queen && captured == Some(Piece::Queen)
+        && reply
+            .and_then(|uci| cozy_chess::util::parse_uci_move(&result, uci).ok())
+            .is_some_and(|movement| movement.to == to && result.is_legal(movement))
+    {
+        return Ok(if checking { "Trade queens with check" } else { "Trade queens" }.into());
+    }
+    if let Some(comment) = defensive_comment(&board, &result, played) {
+        return Ok(comment);
+    }
+    // Passing the opponent's turn here asks what happens if they ignore the
+    // threat. It does not claim mate against every possible defense.
+    if result.null_move().as_ref().is_some_and(has_mate_in_one) {
+        return Ok("Threatens mate in 1".into());
+    }
+    if result.checkers().len() > 1 {
+        return Ok("Double check · King must move".into());
+    }
+    if checking {
+        let king = result.king(enemy);
+        let through_king = piece_attacks(piece, to, occupied ^ king.bitboard(), us)
+            & !attacks & result.colors(enemy);
+        if result.checkers().has(to) && matches!(piece, Piece::Bishop | Piece::Rook | Piece::Queen) {
+            for target in through_king {
+                if cozy_chess::get_between_rays(to, target).has(king) {
+                    if let Some(role @ (Piece::Queen | Piece::Rook)) = result.piece_on(target) {
+                        let name = chess_piece_name(role);
+                        return Ok(format!("Skewer · King in front of {name}"));
+                    }
+                }
+            }
+        }
+        if !result.checkers().has(to) {
+            return Ok("Discovered check · Opens a line to the king".into());
+        }
+    }
+    if captured == Some(Piece::Queen) {
         return Ok(if checking { "Take queen with check" } else { "Capture queen" }.into());
     }
     if piece != Piece::King && targets.len() >= 2 {
-        return Ok(match piece {
+        let label = match piece {
             Piece::Knight => "Knight fork",
             Piece::Pawn => "Pawn fork",
             _ if checking => "Fork with check",
             _ => "Double attack",
-        }.into());
+        };
+        let names: Vec<_> = [Piece::King, Piece::Queen, Piece::Rook, Piece::Bishop, Piece::Knight]
+            .into_iter()
+            .flat_map(|role| (targets & result.pieces(role)).into_iter().map(move |_| chess_piece_name(role)))
+            .take(2)
+            .collect();
+        if let [first, second] = names.as_slice() {
+            let pair = if first == second { format!("two {first}s") } else { format!("{first} and {second}") };
+            return Ok(format!("{label} · {pair}"));
+        }
     }
     if checking {
-        return Ok("Check".into());
+        if result.generate_moves(|moves| {
+            // Stop early once there is a reply other than moving the king.
+            moves.piece != Piece::King && !moves.is_empty()
+        }) {
+            return Ok(if captured.is_some() { "Capture with check" } else { "Check" }.into());
+        }
+        return Ok("Check · King must move".into());
     }
     let mut choices = 0;
     board.generate_moves(|moves| {
@@ -927,7 +981,7 @@ fn move_comment(before: &str, after: &str, notation: &str, mate: Option<u32>) ->
     if choices == 1 {
         return Ok("Only legal move".into());
     }
-    if piece == Piece::Pawn && played.from.file() != to.file() && board.piece_on(to).is_none() {
+    if piece == Piece::Pawn && played.from.file() != to.file() && captured.is_none() {
         return Ok("En passant".into());
     }
     if !board.checkers().is_empty() {
@@ -942,31 +996,158 @@ fn move_comment(before: &str, after: &str, notation: &str, mate: Option<u32>) ->
     if matches!(piece, Piece::Bishop | Piece::Rook | Piece::Queen) {
         let between = cozy_chess::get_between_rays(to, result.king(enemy));
         let pinned = between & attacks & result.pinned() & result.colors(enemy);
-        if !pinned.is_empty() {
-            return Ok("Pin to king".into());
+        if let Some(target) = pinned.into_iter().next() {
+            if let Some(role) = result.piece_on(target) {
+                return Ok(format!("Pin {} to king", chess_piece_name(role)));
+            }
         }
     }
     if !(targets & result.pieces(Piece::Queen)).is_empty() {
         return Ok("Attack queen".into());
     }
-    if board.piece_on(to) == Some(Piece::Rook) {
-        return Ok("Capture rook".into());
+    if let Some(role) = captured {
+        return Ok(format!("Capture {}", chess_piece_name(role)));
+    }
+    if piece == Piece::Pawn {
+        let relevant = to.file().bitboard() | to.file().adjacent();
+        let enemy_pawns = result.pieces(Piece::Pawn) & result.colors(enemy) & relevant;
+        let passed = !enemy_pawns.into_iter().any(|pawn| pawn.rank().relative_to(us) > to.rank().relative_to(us));
+        if passed && to.rank().relative_to(us) >= Rank::Fifth {
+            return Ok(if to.rank().relative_to(us) == Rank::Seventh {
+                "Passed pawn · One step from promotion"
+            } else {
+                "Advance a passed pawn"
+            }.into());
+        }
+    }
+    if piece == Piece::Rook && played.from.file() != to.file()
+        && (result.pieces(Piece::Pawn) & to.file().bitboard()).is_empty()
+    {
+        return Ok(format!("Rook to the {}-file · Open file", to.file()));
+    }
+    if matches!(piece, Piece::Bishop | Piece::Knight)
+        && played.from.rank().relative_to(us) == Rank::First
+        && to.rank().relative_to(us) > Rank::First
+    {
+        return Ok(format!("Develop {}", chess_piece_name(piece)));
     }
     Ok(String::new())
 }
 
-fn show_guide(frame: &BoardFrame, notation: &str, white: bool) -> Result<()> {
+fn has_mate_in_one(board: &cozy_chess::Board) -> bool {
+    board.generate_moves(|moves| {
+        moves.into_iter().any(|movement| {
+            let mut next = board.clone();
+            next.play_unchecked(movement);
+            !next.checkers().is_empty() && !next.generate_moves(|_| true)
+        })
+    })
+}
+
+fn has_promotion(board: &cozy_chess::Board) -> bool {
+    board.generate_moves(|moves| moves.into_iter().any(|movement| movement.promotion.is_some()))
+}
+
+fn can_capture(board: &cozy_chess::Board, square: cozy_chess::Square) -> bool {
+    // In all callers the square contains an opposing piece, so a legal move
+    // to it is a capture. This also rules out pinned attackers.
+    board.generate_moves(|moves| moves.to.has(square))
+}
+
+fn has_capture_without_recapture(board: &cozy_chess::Board, square: cozy_chess::Square) -> bool {
+    board.generate_moves(|moves| {
+        moves.to.has(square) && moves.into_iter().filter(|movement| movement.to == square).any(|movement| {
+            let mut next = board.clone();
+            next.play_unchecked(movement);
+            !can_capture(&next, square)
+        })
+    })
+}
+
+fn defensive_comment(
+    before: &cozy_chess::Board,
+    after: &cozy_chess::Board,
+    played: cozy_chess::Move,
+) -> Option<String> {
+    use cozy_chess::Piece;
+
+    // A null move lets us identify what the opponent could have done if
+    // this side had ignored the threat.
+    let threat = before.null_move()?;
+    if has_promotion(&threat) && !has_promotion(after) {
+        return Some("Stop promotion".into());
+    }
+    if has_mate_in_one(&threat) && !has_mate_in_one(after) {
+        return Some("Prevent mate in 1".into());
+    }
+
+    let us = before.side_to_move();
+    for role in [Piece::Queen, Piece::Rook, Piece::Knight, Piece::Bishop] {
+        for from in before.pieces(role) & before.colors(us) {
+            if !has_capture_without_recapture(&threat, from) {
+                continue;
+            }
+            let to = if from == played.from { played.to } else { from };
+            if after.color_on(to) != Some(us) || after.piece_on(to) != Some(role) {
+                continue;
+            }
+            let name = chess_piece_name(role);
+            if !can_capture(after, to) {
+                return Some(format!("Save the {name}"));
+            }
+            if !has_capture_without_recapture(after, to) {
+                return Some(format!("Defend the {name}"));
+            }
+        }
+    }
+    None
+}
+
+fn chess_piece_name(piece: cozy_chess::Piece) -> &'static str {
+    use cozy_chess::Piece;
+    match piece {
+        Piece::Pawn => "pawn",
+        Piece::Knight => "knight",
+        Piece::Bishop => "bishop",
+        Piece::Rook => "rook",
+        Piece::Queen => "queen",
+        Piece::King => "king",
+    }
+}
+
+fn piece_attacks(
+    piece: cozy_chess::Piece,
+    square: cozy_chess::Square,
+    blockers: cozy_chess::BitBoard,
+    color: cozy_chess::Color,
+) -> cozy_chess::BitBoard {
+    use cozy_chess::*;
+    match piece {
+        Piece::Pawn => get_pawn_attacks(square, color),
+        Piece::Knight => get_knight_moves(square),
+        Piece::Bishop => get_bishop_moves(square, blockers),
+        Piece::Rook => get_rook_moves(square, blockers),
+        Piece::Queen => get_rook_moves(square, blockers) | get_bishop_moves(square, blockers),
+        Piece::King => get_king_moves(square),
+    }
+}
+
+fn guide_geometry(frame: &BoardFrame, notation: &str, white: bool) -> Result<[u32; 7]> {
     let (board, _) = get_best_chessboard_match(&frame.detection).context("Missing guide board")?;
     let origin = (board[0] as u32, board[1] as u32);
     let size = ((board[2] + board[3]) / 16.0).round() as u32;
     let (x, y) = notation_to_positions(origin, size, &notation[..2], white).context("Invalid source")?;
     let (tx, ty) = notation_to_positions(origin, size, &notation[2..4], white).context("Invalid target")?;
-    println!("Guide: {notation} {x} {y} {tx} {ty} {size} {} {}", frame.image.width(), frame.image.height());
-    Ok(())
+    Ok([x, y, tx, ty, size, frame.image.width(), frame.image.height()])
+}
+
+fn publish_guide(notation: &str, [x, y, tx, ty, size, width, height]: [u32; 7]) {
+    println!("Guide: {notation} {x} {y} {tx} {ty} {size} {width} {height}");
 }
 
 // Only observe in guide mode. A quick opponent reply can arrive between captures.
 fn wait_for_manual_move(
+    initial: &BoardFrame,
     fen: &str,
     suggestion: &str,
     white: bool,
@@ -978,12 +1159,26 @@ fn wait_for_manual_move(
     let choices = legal_replies(fen)?;
     let mut previous = String::new();
     let mut last_read = Instant::now();
+    let mut last_matching_board = last_read;
+    let mut uncertain_since = None;
+    let mut recovery_frames = 0;
+    let mut marker = guide_geometry(initial, suggestion, white)?;
+    publish_guide(suggestion, marker);
+    let mut showing = true;
+    let hide_if_stale = |showing: &mut bool, uncertain_since: &mut Option<Instant>| {
+        if *showing && uncertain_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(450) {
+            println!("Guide hidden");
+            *showing = false;
+        }
+    };
+
     loop {
         std::thread::sleep(delay);
         let frame = match take_board_frame(input, detector, white, level, None) {
             Ok(frame) => frame,
             Err(error) => {
-                println!("Guide hidden");
+                hide_if_stale(&mut showing, &mut uncertain_since);
+                recovery_frames = 0;
                 previous.clear();
                 anyhow::ensure!(last_read.elapsed() < Duration::from_secs(10), "Lost board: {error}");
                 continue;
@@ -991,14 +1186,32 @@ fn wait_for_manual_move(
         };
         last_read = Instant::now();
         if frame.board.eq_ignore_ascii_case(placement(fen)) {
-            show_guide(&frame, suggestion, white)?;
+            last_matching_board = last_read;
+            uncertain_since = None;
             previous.clear();
+            if !showing {
+                recovery_frames += 1;
+                if recovery_frames < 2 {
+                    continue;
+                }
+            }
+            let geometry = guide_geometry(&frame, suggestion, white)?;
+            // Bounding boxes can wobble slightly even when the board is stationary.
+            if !showing || geometry[5..] != marker[5..]
+                || geometry[..5].iter().zip(marker).any(|(&new, old)| new.abs_diff(old) > 3)
+            {
+                publish_guide(suggestion, geometry);
+                marker = geometry;
+                showing = true;
+            }
             continue;
         }
-        println!("Guide hidden");
         if let Some((played, after)) = matching_reply(&choices, &frame.board) {
+            println!("Guide hidden");
             return Ok((played.clone(), after.clone(), None));
         }
+        hide_if_stale(&mut showing, &mut uncertain_since);
+        recovery_frames = 0;
         if !previous.eq_ignore_ascii_case(&frame.board) {
             previous = frame.board;
             continue;
@@ -1007,14 +1220,22 @@ fn wait_for_manual_move(
         for (played, after) in &choices {
             let replies = legal_replies(after)?;
             if let Some((reply, result)) = matching_reply(&replies, &frame.board) {
-                anyhow::ensure!(found.is_none(), "Ambiguous move sequence, rereading board");
+                if found.is_some() {
+                    found = None;
+                    break;
+                }
                 found = Some((played.clone(), after.clone(), reply.clone(), result.clone()));
             }
         }
         if let Some((played, after, reply, result)) = found {
+            println!("Guide hidden");
             return Ok((played, after, Some(NextTurn::Reply(frame, reply, result))));
         }
-        anyhow::bail!("Guide position changed, rereading board");
+        // A drag or animation can produce two similar incomplete frames.
+        anyhow::ensure!(
+            last_matching_board.elapsed() < Duration::from_secs(2),
+            "Guide position changed, rereading board"
+        );
     }
 }
 

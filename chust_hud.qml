@@ -10,6 +10,8 @@ Window {
     property string guideComment: ""
     property string autoComment: ""
     readonly property bool suggesting: guide.length === 7
+    readonly property color moveAccent: guideComment.startsWith("CHECKMATE") ? "#ffd278"
+        : guideComment === "BRILLIANT MOVE" ? "#58e1d1" : "#f2f0e6"
     width: guideMode ? Screen.width : 384
     height: guideMode ? Screen.height : content.implicitHeight + 56
     color: "transparent"
@@ -79,27 +81,18 @@ Window {
     Repeater {
         model: hud.suggesting ? 2 : 0
         delegate: Rectangle {
+            id: square
             required property int index
             readonly property bool destination: index === 1
-            width: Math.max(0, arrow.cell - 6)
-            height: width
+            width: Math.max(0, (hud.guide[4] || 0) * arrow.sx - 8)
+            height: Math.max(0, (hud.guide[4] || 0) * arrow.sy - 8)
             x: arrow.x + (destination ? arrow.dx : 0) - width / 2
             y: arrow.y + (destination ? arrow.dy : 0) - height / 2
-            radius: width * 0.14
+            radius: Math.min(8, arrow.cell * 0.11)
             antialiasing: true
-            color: destination ? "#30ffbd42" : "#0dfff5d8"
-            border.width: 1
-            border.color: "#ad392907"
-
-            Rectangle {
-                anchors.fill: parent
-                anchors.margins: 1
-                radius: Math.max(0, parent.radius - 1)
-                antialiasing: true
-                color: "transparent"
-                border.width: Math.max(2, Math.round(arrow.cell * 0.032))
-                border.color: parent.destination ? "#ffbd42" : "#fff4d2"
-            }
+            color: destination ? Qt.alpha(hud.moveAccent, 0.14) : "transparent"
+            border.width: destination ? 2 : 1
+            border.color: Qt.alpha(hud.moveAccent, destination ? 0.76 : 0.48)
         }
     }
 
@@ -116,31 +109,35 @@ Window {
         width: Math.sqrt(dx * dx + dy * dy)
         transformOrigin: Item.TopLeft
         rotation: Math.atan2(dy, dx) * 180 / Math.PI
-        opacity: 0.9
+        readonly property real shaft: Math.max(3, Math.min(6, cell * 0.066))
+        readonly property real start: cell * 0.26
+        readonly property real tip: width - cell * 0.08
+        readonly property real wing: cell * 0.255
+
+        component ArrowStroke: ShapePath {
+            capStyle: ShapePath.RoundCap
+            joinStyle: ShapePath.RoundJoin
+            fillColor: "transparent"
+            startX: arrow.start
+            startY: 0
+            PathLine { x: arrow.tip; y: 0 }
+            PathMove { x: arrow.tip - arrow.wing; y: -arrow.wing * 0.65 }
+            PathLine { x: arrow.tip; y: 0 }
+            PathLine { x: arrow.tip - arrow.wing; y: arrow.wing * 0.65 }
+        }
 
         Shape {
             width: arrow.width
             height: arrow.cell
             antialiasing: true
             preferredRendererType: Shape.CurveRenderer
-            ShapePath {
-                readonly property real u: arrow.cell
-                strokeColor: "#65390f"
-                strokeWidth: Math.max(1.5, u * 0.025)
-                fillColor: "#ffbd42"
-                joinStyle: ShapePath.RoundJoin
-                startX: u * 0.26
-                startY: -u * 0.074
-                PathLine { x: arrow.width - arrow.cell * 0.38; y: -arrow.cell * 0.074 }
-                PathLine { x: arrow.width - arrow.cell * 0.38; y: -arrow.cell * 0.21 }
-                PathLine { x: arrow.width; y: 0 }
-                PathLine { x: arrow.width - arrow.cell * 0.38; y: arrow.cell * 0.21 }
-                PathLine { x: arrow.width - arrow.cell * 0.38; y: arrow.cell * 0.074 }
-                PathLine { x: arrow.cell * 0.26; y: arrow.cell * 0.074 }
-                PathQuad {
-                    controlX: arrow.cell * 0.13; controlY: 0
-                    x: arrow.cell * 0.26; y: -arrow.cell * 0.074
-                }
+            ArrowStroke {
+                strokeColor: "#cb101113"
+                strokeWidth: arrow.shaft + 3
+            }
+            ArrowStroke {
+                strokeColor: hud.moveAccent
+                strokeWidth: arrow.shaft
             }
         }
     }
@@ -148,8 +145,6 @@ Window {
     Rectangle {
         id: comment
         visible: hud.suggesting && hud.guideComment.length > 0
-        readonly property bool mate: hud.guideComment.startsWith("CHECKMATE")
-        readonly property bool brilliant: hud.guideComment === "BRILLIANT MOVE"
         readonly property real targetX: arrow.x + arrow.dx
         readonly property real targetY: arrow.y + arrow.dy
         readonly property real topEdge: targetY - arrow.cell / 2
@@ -157,22 +152,33 @@ Window {
         // Leave a downward arrow clear where it crosses the square's top edge.
         readonly property real offset: arrow.dy > 0 && !below
             ? (arrow.dx >= 0 ? 1 : -1) * (width / 2 + arrow.cell * 0.12) : 0
-        width: commentText.implicitWidth + 24
+        width: Math.min(hud.width - 12, commentText.implicitWidth + 28, 296)
         height: commentText.implicitHeight + 12
         x: Math.max(6, Math.min(hud.width - width - 6, targetX - width / 2 + offset))
         y: below ? targetY + arrow.cell / 2 + 6 : topEdge - height - 6
         radius: 8
-        color: brilliant ? "#57e0ce" : mate ? "#ffca60" : "#f519201d"
-        border.color: brilliant ? "#12514b" : mate ? "#654415" : "#ffe2a4"
+        color: "#fa1c1c1f"
+        border.color: Qt.alpha(hud.moveAccent, 0.38)
+        Rectangle {
+            x: 8
+            anchors.verticalCenter: parent.verticalCenter
+            width: 3
+            height: Math.min(14, parent.height - 10)
+            radius: 1.5
+            color: hud.moveAccent
+        }
         Text {
             id: commentText
-            anchors.centerIn: parent
+            anchors.verticalCenter: parent.verticalCenter
+            x: 17
+            width: parent.width - 28
+            wrapMode: Text.Wrap
             text: hud.guideComment
             textFormat: Text.PlainText
             font.family: "Inter"
             font.pixelSize: Math.round(Math.max(12, Math.min(16, arrow.cell * 0.18)))
             font.weight: Font.DemiBold
-            color: comment.brilliant ? "#082d29" : comment.mate ? "#241903" : "#fff4da"
+            color: hud.moveAccent
         }
     }
 
@@ -231,6 +237,8 @@ Window {
             }
             Text {
                 visible: !hud.guideMode && hud.currentSide === "Chust" && text.length > 0
+                width: parent.width
+                wrapMode: Text.Wrap
                 text: hud.autoComment
                 textFormat: Text.PlainText
                 color: text.startsWith("CHECKMATE") ? "#ffca60" :

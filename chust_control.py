@@ -12,14 +12,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from PySide6.QtCore import QProcess, QProcessEnvironment, QSettings, QSize, QTimer, Qt
-from PySide6.QtGui import QColor, QFont, QIcon, QShortcut
+from PySide6.QtGui import QColor, QFont, QIcon, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
-    QComboBox,
     QCheckBox,
+    QButtonGroup,
     QFrame,
     QHBoxLayout,
-    QTreeWidget, QTreeWidgetItem, QHeaderView,
+    QTreeWidget, QTreeWidgetItem, QHeaderView, QTabWidget,
     QLabel,
     QMainWindow,
     QPushButton,
@@ -30,7 +30,7 @@ from PySide6.QtWidgets import (
 
 
 from chust_shortcuts import HudShortcuts
-from chust_visuals import ACCENT, LIVE, NEUTRAL, STYLE, OPENING, PositionBoard
+from chust_visuals import ACCENT, LIVE, NEUTRAL, STYLE, OPENING, BoardStage, MoveRowDelegate, MoveTimeline, PositionBoard, PresetPicker
 
 
 APP_NAME = "Kil’s LACB4U"
@@ -141,8 +141,8 @@ class ChustControl(QMainWindow):
     def __init__(self) -> None:
         super().__init__()
         self.setWindowTitle(APP_NAME)
-        self.setMinimumSize(790, 625)
-        self.resize(1040, 740)
+        self.setMinimumSize(1000, 640)
+        self.resize(1280, 790)
         self.setStyleSheet(STYLE)
         self.process = QProcess(self)
         self.process.setWorkingDirectory(str(ROOT))
@@ -185,60 +185,143 @@ class ChustControl(QMainWindow):
         frame = QFrame()
         frame.setObjectName(name)
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(20, 16, 20, 16)
+        layout.setContentsMargins(16, 16, 16, 16)
         layout.setSpacing(8)
         return frame, layout
 
     def build_dashboard(self) -> None:
         body = QWidget()
         body.setObjectName("controlBody")
-        layout = QVBoxLayout(body)
-        layout.setContentsMargins(24, 16, 24, 16)
-        layout.setSpacing(16)
+        layout = QHBoxLayout(body)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
 
-        header = QHBoxLayout()
-        header.setSpacing(12)
-        icon = QLabel()
-        icon.setPixmap(QIcon(str(APP_ICON)).pixmap(36, 36))
-        header.addWidget(icon)
-        title = QLabel(APP_NAME)
-        title.setFont(QFont("Inter", 16, QFont.Weight.DemiBold))
-        header.addWidget(title)
-        header.addStretch()
-        self.mode = QComboBox()
-        self.mode.addItem("Auto · play for me", "auto")
-        self.mode.addItem("Guide · highlight only", "guide")
-        self.mode.setCurrentIndex(1 if self.settings.value("mode") == "guide" else 0)
-        self.mode.setAccessibleName("Play mode")
-        header.addWidget(self.mode)
+        main = QWidget()
+        main_layout = QVBoxLayout(main)
+        main_layout.setContentsMargins(18, 14, 18, 14)
+        main_layout.setSpacing(12)
+
+        toolbar = QFrame()
+        toolbar.setObjectName("workspaceToolbar")
+        transport = QHBoxLayout(toolbar)
+        transport.setContentsMargins(0, 1, 0, 1)
+        transport.setSpacing(10)
+        title = QLabel("Match review")
+        title.setFont(QFont("Inter Display", 25, QFont.Weight.DemiBold))
+        transport.addWidget(title, 1)
         self.status = QLabel()
+        self.status.setObjectName("sessionStatus")
         self.set_status("Stopped", NEUTRAL)
-        header.addWidget(self.status)
-        self.start_button = QPushButton("Start bot")
-        self.stop_button = QPushButton("Stop bot")
+        transport.addWidget(self.status)
+        transport.addSpacing(8)
+        self.mode_switch = QWidget()
+        self.mode_switch.setObjectName("modeSwitch")
+        self.mode_switch.setAccessibleName("Play mode")
+        mode_layout = QHBoxLayout(self.mode_switch)
+        mode_layout.setContentsMargins(3, 3, 3, 3)
+        mode_layout.setSpacing(3)
+        self.modes = QButtonGroup(self)
+        for label, mode in (("Auto", "auto"), ("Guide", "guide")):
+            button = QPushButton(label)
+            button.setObjectName("modeOption")
+            button.setCheckable(True)
+            button.setProperty("mode", mode)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
+            button.setChecked(self.settings.value("mode", "auto") == mode)
+            mode_layout.addWidget(button)
+            self.modes.addButton(button)
+        if self.modes.checkedButton() is None:
+            self.modes.buttons()[0].setChecked(True)
+        self.modes.buttonClicked.connect(self.change_mode)
+        self.mode_switch.setFixedWidth(150)
+        transport.addWidget(self.mode_switch)
+        rail, rail_layout = self.panel("sessionRail")
+        rail.setFixedWidth(222)
+        rail_layout.setContentsMargins(17, 20, 17, 15)
+        rail_layout.setSpacing(10)
+        icon = QLabel()
+        icon.setPixmap(QIcon(str(APP_ICON)).pixmap(42, 42))
+        rail_layout.addWidget(icon)
+        brand = QLabel(APP_NAME)
+        brand.setFont(QFont("Inter Display", 19, QFont.Weight.DemiBold))
+        rail_layout.addWidget(brand)
+        rail_layout.addSpacing(10)
+        settings_title = QLabel("Engine")
+        settings_title.setObjectName("panelTitle")
+        rail_layout.addWidget(settings_title)
+        rail_layout.addSpacing(4)
+        strength_label = self.section_label("Stockfish preset")
+        rail_layout.addWidget(strength_label)
+        self.strength = PresetPicker()
+        for name, (depth, ms) in STRENGTH_PRESETS.items():
+            self.strength.addItem(name, name)
+            self.strength.setItemData(
+                self.strength.count() - 1, f"Depth {depth} · {ms / 1000:g}s", Qt.ItemDataRole.ToolTipRole
+            )
+        saved = self.strength.findData(self.settings.value("strength", "Strong"))
+        self.strength.setCurrentIndex(saved if saved >= 0 else self.strength.findData("Strong"))
+        strength_label.setBuddy(self.strength)
+        rail_layout.addWidget(self.strength)
+        self.strength_info = self.section_label("")
+        rail_layout.addWidget(self.strength_info)
+        self.strength.currentIndexChanged.connect(self.update_strength)
+        self.update_strength()
+        self.brilliant = QCheckBox("Prefer Brilliant moves")
+        self.brilliant.setToolTip("Prefer sound sacrifices within 0.25 pawns of Stockfish’s best move.")
+        self.brilliant.setChecked(self.settings.value("prefer_brilliant", False, type=bool))
+        self.brilliant.toggled.connect(lambda enabled: self.settings.setValue("prefer_brilliant", enabled))
+        rail_layout.addWidget(self.brilliant)
+        rail_layout.addSpacing(4)
+
+        self.start_button = QPushButton()
+        self.stop_button = QPushButton()
         for button, name, action in (
             (self.start_button, "start", self.start_bot),
             (self.stop_button, "stop", self.stop_bot),
         ):
             button.setObjectName(name)
-            button.setFixedSize(116, 40)
+            button.setFixedSize(112, 36)
+            button.setCursor(Qt.CursorShape.PointingHandCursor)
             button.clicked.connect(action)
-            header.addWidget(button)
-        self.mode.currentIndexChanged.connect(self.change_mode)
+            transport.addWidget(button)
         self.stop_button.setEnabled(False)
         self.stop_button.hide()
+        self.change_mode()
         self.process.stateChanged.connect(self.show_process_controls)
-        layout.addLayout(header)
+        main_layout.addWidget(toolbar)
+        rail_layout.addSpacing(12)
+        overlay_title = QLabel("Overlay")
+        overlay_title.setObjectName("panelTitle")
+        rail_layout.addWidget(overlay_title)
+        self.hud_button = QPushButton("Hide HUD")
+        self.history_button = QPushButton("Hide history")
+        self.hud_button.clicked.connect(lambda: self.use_shortcut("toggle-hud"))
+        self.history_button.clicked.connect(lambda: self.use_shortcut("compact-hud"))
+        self.update_hud_buttons()
+        rail_layout.addWidget(self.hud_button)
+        rail_layout.addWidget(self.history_button)
+        rail_layout.addStretch(1)
+        self.shortcut_button = QPushButton("Set up global shortcuts")
+        self.shortcut_button.clicked.connect(self.shortcuts.configure)
+        self.shortcuts.configuring.connect(lambda pending: self.shortcut_button.setEnabled(not pending))
+        rail_layout.addWidget(self.shortcut_button)
+        self.shortcut_info = self.section_label("Ctrl+Shift+K · Start / stop")
+        self.shortcut_info.setWordWrap(True)
+        rail_layout.addWidget(self.shortcut_info)
 
+        layout.addWidget(rail)
         workspace = QHBoxLayout()
-        workspace.setSpacing(24)
-        board_area = QVBoxLayout()
-        board_area.setSpacing(8)
+        workspace.setSpacing(12)
+        board_panel, board_area = self.panel("boardPanel")
         board_header = QHBoxLayout()
-        self.position_title = QLabel("Starting position")
-        self.position_title.setFont(QFont("Inter", 13, QFont.Weight.DemiBold))
-        board_header.addWidget(self.position_title)
-        board_header.addStretch()
+        board_heading = QVBoxLayout()
+        board_heading.setSpacing(2)
+        board_title = QLabel("Position")
+        board_title.setObjectName("panelTitle")
+        board_heading.addWidget(board_title)
+        self.position_title = self.section_label("Starting position")
+        board_heading.addWidget(self.position_title)
+        board_header.addLayout(board_heading, 1)
         self.flip = QPushButton("Flip board")
         self.flip.setObjectName("quiet")
         self.flip.setToolTip("Rotate this preview only")
@@ -246,93 +329,100 @@ class ChustControl(QMainWindow):
         board_header.addWidget(self.flip)
         board_area.addLayout(board_header)
         self.board = PositionBoard()
-        board_area.addWidget(self.board, 1)
+        stage = BoardStage()
+        stage_layout = QVBoxLayout(stage)
+        stage_layout.setContentsMargins(8, 8, 8, 8)
+        stage_layout.addWidget(self.board)
+        board_area.addWidget(stage, 1)
         self.detail = QLabel("Open a match, then start the bot")
         self.detail.setObjectName("muted")
         self.detail.setWordWrap(True)
-        self.detail.setMinimumHeight(36)
+        self.detail.setMinimumHeight(32)
         board_area.addWidget(self.detail)
 
-
-        sidebar = QVBoxLayout()
-        sidebar.setSpacing(12)
-        settings_panel, settings_layout = self.panel()
-        settings_row = QHBoxLayout()
-        strength_label = QLabel("Stockfish")
-        strength_label.setFont(QFont("Inter", 11, QFont.Weight.DemiBold))
-        self.strength = QComboBox()
-        for name, (depth, ms) in STRENGTH_PRESETS.items():
-            self.strength.addItem(f"{name} · depth {depth} / {ms / 1000:g}s", name)
-        self.change_mode()
-        saved = self.strength.findData(self.settings.value("strength", "Strong"))
-        self.strength.setCurrentIndex(saved if saved >= 0 else self.strength.findData("Strong"))
-        self.strength.currentIndexChanged.connect(
-            lambda _index: self.settings.setValue("strength", self.strength.currentData())
-        )
-        self.process.stateChanged.connect(
-            lambda state: self.strength.setEnabled(state == QProcess.ProcessState.NotRunning)
-        )
-        strength_label.setBuddy(self.strength)
-        settings_row.addWidget(strength_label)
-        settings_row.addStretch()
-        settings_row.addWidget(self.strength)
-        settings_layout.addLayout(settings_row)
-        self.brilliant = QCheckBox("Prefer Brilliant moves")
-        self.brilliant.setToolTip(
-            "Check up to five moves for a sacrifice within 0.25 pawns of the best. "
-            "Runs alongside the main search for up to 450 ms."
-        )
-        self.brilliant.setChecked(self.settings.value("prefer_brilliant", False, type=bool))
-        self.brilliant.toggled.connect(lambda enabled: self.settings.setValue("prefer_brilliant", enabled))
-        settings_layout.addWidget(self.brilliant)
-        self.engine_info = self.section_label("Depth and search time appear after a move")
+        self.engine_info = self.section_label("Engine idle")
         self.engine_info.setWordWrap(True)
-        settings_layout.addWidget(self.engine_info)
-        board_area.addWidget(settings_panel)
+        board_area.addWidget(self.engine_info)
 
-        review_panel, review_layout = self.panel()
-        review_title = QLabel("Move review")
-        review_title.setFont(QFont("Inter", 13, QFont.Weight.DemiBold))
+        review_panel, review_shell = self.panel()
+        review_panel.setMinimumWidth(350)
+        pages = QTabWidget()
+        review_shell.addWidget(pages, 1)
+        moves_page = QWidget()
+        review_layout = QVBoxLayout(moves_page)
+        review_layout.setContentsMargins(0, 8, 0, 0)
+        review_layout.setSpacing(10)
+        pages.addTab(moves_page, "Move review")
+        self.spotlight, spotlight_layout = self.panel("moveSpotlight")
+        spotlight_layout.setContentsMargins(14, 10, 14, 10)
+        spotlight_layout.setSpacing(3)
+        self.spotlight_label = self.section_label("Latest move")
+        spotlight_layout.addWidget(self.spotlight_label)
+        spotlight_row = QHBoxLayout()
+        spotlight_row.setSpacing(8)
+        self.spotlight_move = QLabel("—")
+        self.spotlight_move.setFont(QFont("Inter Display", 25, QFont.Weight.Medium))
+        spotlight_row.addWidget(self.spotlight_move, 1)
+        self.spotlight_icon = QLabel()
+        self.spotlight_icon.setFixedSize(24, 24)
+        spotlight_row.addWidget(self.spotlight_icon)
+        self.spotlight_grade = QLabel()
+        self.spotlight_grade.setObjectName("gradeLabel")
+        spotlight_row.addWidget(self.spotlight_grade)
+        spotlight_layout.addLayout(spotlight_row)
+        self.spotlight_comment = self.section_label("")
+        self.spotlight_comment.setWordWrap(True)
+        spotlight_layout.addWidget(self.spotlight_comment)
+        review_layout.addWidget(self.spotlight)
+        self.update_spotlight()
         review_header = QHBoxLayout()
-        review_title.setMinimumHeight(36)
-        review_header.addWidget(review_title)
+        self.move_summary = self.section_label("0 moves")
+        review_header.addWidget(self.move_summary)
         review_header.addStretch()
-        self.latest_button = QPushButton("Latest position")
-        self.latest_button.clicked.connect(self.follow_latest)
-        self.latest_button.hide()
-        review_header.addWidget(self.latest_button)
         review_layout.addLayout(review_header)
         self.review = QTreeWidget()
         self.review.setHeaderLabels(["#", "Player", "Move", "Rating"])
         self.review.setRootIsDecorated(False)
         self.review.setUniformRowHeights(True)
         self.review.setIconSize(QSize(22, 22))
+        self.review.setItemDelegate(MoveRowDelegate(self.review))
+        self.review.setMouseTracking(True)
         self.review.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.review.header().setSectionsMovable(False)
-        self.review.header().setMinimumSectionSize(32)
-        for column, width in enumerate((36, 84, 84)):
+        self.review.header().setMinimumSectionSize(28)
+        for column, width in enumerate((30, 82)):
             self.review.header().setSectionResizeMode(column, QHeaderView.ResizeMode.Fixed)
             self.review.setColumnWidth(column, width)
         self.review.itemSelectionChanged.connect(self.inspect_selection)
         self.review.header().setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
         self.review.header().setStretchLastSection(False)
         self.review.header().setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
-        self.review.setColumnWidth(3, 132)
+        self.review.setColumnWidth(3, 112)
         self.review.setAccessibleName("Move history, newest first")
         review_layout.addWidget(self.review, 1)
-        self.review_empty = QLabel("Open a match and start Chust to review moves", self.review.viewport())
-        self.review_empty.setObjectName("muted")
-        self.review_empty.setWordWrap(True)
-        self.review_empty.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.review_empty = QWidget(self.review.viewport())
+        empty_content = QVBoxLayout(self.review_empty)
+        empty_content.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_content.setSpacing(6)
+        empty_title = QLabel("No moves yet")
+        empty_title.setObjectName("panelTitle")
+        empty_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_content.addWidget(empty_title)
+        empty_hint = self.section_label("Play a move to see its rating and position here.")
+        empty_hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        empty_hint.setWordWrap(True)
+        empty_content.addWidget(empty_hint)
         empty_layout = QVBoxLayout(self.review.viewport())
+        empty_layout.setContentsMargins(16, 16, 16, 16)
         empty_layout.addWidget(self.review_empty)
-        sidebar.addWidget(review_panel, 3)
 
-        activity_panel, activity_layout = self.panel()
+        activity_panel = QWidget()
+        activity_layout = QVBoxLayout(activity_panel)
+        activity_layout.setContentsMargins(0, 8, 0, 0)
+        activity_layout.setSpacing(8)
+        pages.addTab(activity_panel, "Activity")
         activity_header = QHBoxLayout()
-        activity_title = QLabel("Activity")
-        activity_title.setFont(QFont("Inter", 13, QFont.Weight.DemiBold))
-        activity_header.addWidget(activity_title)
+        activity_header.addWidget(self.section_label("Session log"))
         activity_header.addStretch()
         clear = QPushButton("Clear")
         clear.setObjectName("quiet")
@@ -346,45 +436,67 @@ class ChustControl(QMainWindow):
         self.log.setMinimumHeight(52)
         clear.clicked.connect(self.log.clear)
         activity_layout.addWidget(self.log, 1)
-        sidebar.addWidget(activity_panel, 2)
-        workspace.addLayout(sidebar, 3)
-        workspace.addLayout(board_area, 2)
-        layout.addLayout(workspace, 1)
+        workspace.addWidget(review_panel, 5)
+        workspace.addWidget(board_panel, 6)
+        main_layout.addLayout(workspace, 1)
 
-        line = QFrame()
-        line.setObjectName("line")
-        line.setFixedHeight(1)
-        layout.addWidget(line)
-        shortcut_row = QHBoxLayout()
-        shortcut_row.setSpacing(8)
-        self.hud_button = QPushButton("Hide HUD")
-        self.history_button = QPushButton("Compact HUD")
-        self.hud_button.clicked.connect(lambda: self.use_shortcut("toggle-hud"))
-        self.history_button.clicked.connect(lambda: self.use_shortcut("compact-hud"))
-        self.update_hud_buttons()
-        shortcut_row.addWidget(self.hud_button)
-        shortcut_row.addWidget(self.history_button)
-        self.shortcut_button = QPushButton("Set up global shortcuts")
-        self.shortcut_button.clicked.connect(self.shortcuts.configure)
-        self.shortcuts.configuring.connect(lambda pending: self.shortcut_button.setEnabled(not pending))
-        self.shortcut_info = QLabel("Ctrl+Shift+K  Start / stop")
-        self.shortcut_info.setObjectName("muted")
-        self.shortcut_info.setWordWrap(True)
-        shortcut_row.addWidget(self.shortcut_info, 1)
-        self.shortcut_info.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        shortcut_row.addWidget(self.shortcut_button)
-        layout.addLayout(shortcut_row)
+        scrubber, scrubber_layout = self.panel("reviewTransport")
+        scrubber_layout.setContentsMargins(14, 7, 14, 7)
+        scrubber_row = QHBoxLayout()
+        scrubber_row.setSpacing(10)
+        timeline_title = QLabel("Move timeline")
+        timeline_title.setObjectName("panelTitle")
+        scrubber_row.addWidget(timeline_title)
+        self.view_state = self.section_label("Following latest")
+        scrubber_row.addWidget(self.view_state)
+        scrubber_row.addStretch()
+        self.older_position = QPushButton("‹")
+        self.newer_position = QPushButton("›")
+        for button, label, offset in (
+            (self.older_position, "Previous position", -1),
+            (self.newer_position, "Next position", 1),
+        ):
+            button.setObjectName("stepButton")
+            button.setFixedWidth(32)
+            button.setAccessibleName(label)
+            button.setToolTip(label)
+            button.setEnabled(False)
+            button.clicked.connect(lambda _checked=False, direction=offset: self.step_position(direction))
+            scrubber_row.addWidget(button)
+        self.latest_button = QPushButton("Return to latest")
+        self.latest_button.clicked.connect(self.follow_latest)
+        self.latest_button.setEnabled(False)
+        scrubber_row.addWidget(self.latest_button)
+        scrubber_layout.addLayout(scrubber_row)
+        self.timeline = MoveTimeline()
+        scrubber_layout.addWidget(self.timeline)
+        main_layout.addWidget(scrubber)
+        self.update_timeline()
+        layout.addWidget(main, 1)
         self.setCentralWidget(body)
 
-    def change_mode(self):
-        self.guiding = self.mode.currentData() == "guide"
-        self.settings.setValue("mode", self.mode.currentData())
+    def change_mode(self, _button=None):
+        mode = self.modes.checkedButton().property("mode")
+        self.guiding = mode == "guide"
+        self.settings.setValue("mode", mode)
+        for button in self.modes.buttons():
+            button.setToolTip(
+                "Highlight moves for you to play" if button.property("mode") == "guide"
+                else "Play moves on the game board"
+            )
         self.start_button.setText("Start guide" if self.guiding else "Start bot")
         self.stop_button.setText("Stop guide" if self.guiding else "Stop bot")
 
+    def update_strength(self):
+        name = self.strength.currentData()
+        depth, ms = STRENGTH_PRESETS[name]
+        self.settings.setValue("strength", name)
+        self.strength_info.setText(f"Depth {depth} · Up to {ms / 1000:g}s")
+
     def show_process_controls(self, state):
         active = state != QProcess.ProcessState.NotRunning
-        self.mode.setEnabled(not active)
+        self.mode_switch.setEnabled(not active)
+        self.strength.setEnabled(not active)
         self.brilliant.setEnabled(not active)
         self.start_button.setVisible(not active)
         self.stop_button.setVisible(active)
@@ -447,22 +559,74 @@ class ChustControl(QMainWindow):
             self.follow_latest()
             return
         self.selected_move = move
-        self.latest_button.show()
+        self.view_state.setText("Reviewing history")
+        self.update_timeline()
+        self.update_spotlight()
+        self.latest_button.setEnabled(True)
         self.board.set_position(move.position, move.notation.replace(" → ", ""))
         self.position_title.setText(f"{move.side} · {move.notation}" + (" (sent)" if move.expected else ""))
 
     def follow_latest(self):
         self.selected_move = None
+        self.view_state.setText("Following latest")
         self.review.setCurrentItem(None)
         self.review.clearSelection()
-        self.latest_button.hide()
+        self.latest_button.setEnabled(False)
         self.review.scrollToTop()
         placement, notation, title = self.latest
         self.board.set_position(placement, notation)
         self.position_title.setText(title)
+        self.update_timeline()
+        self.update_spotlight()
+
+    def seek_move(self, index: int) -> None:
+        if not 0 <= index < len(self.recent_moves):
+            return
+        move = self.recent_moves[index]
+        if move.position and move.item is not None:
+            self.review.setCurrentItem(move.item)
+            self.review.scrollToItem(move.item)
+        else:
+            self.update_timeline()
+
+    def step_position(self, direction: int) -> None:
+        index = self.timeline.value()
+        stop = len(self.recent_moves) if direction > 0 else -1
+        for candidate in range(index + direction, stop, direction):
+            if self.recent_moves[candidate].position:
+                self.seek_move(candidate)
+                break
+
+    def update_timeline(self) -> None:
+        entries = tuple((move.rating, bool(move.position)) for move in self.recent_moves)
+        position = self.selected_move.item if self.selected_move else None
+        index = position.data(0, Qt.ItemDataRole.UserRole) if position is not None else max(0, len(entries) - 1)
+        self.timeline.set_history(entries, index)
+        self.older_position.setEnabled(any(has_position for _, has_position in entries[:index]))
+        self.newer_position.setEnabled(any(has_position for _, has_position in entries[index + 1:]))
+
+    def update_spotlight(self) -> None:
+        move = self.selected_move or (self.recent_moves[-1] if self.recent_moves else None)
+        self.spotlight.setVisible(move is not None)
+        self.spotlight_label.setText(
+            f"{'Selected' if self.selected_move else 'Latest'} move · {move.side}" if move else "Latest move"
+        )
+        self.spotlight_move.setText(move.notation if move else "—")
+        self.spotlight_grade.setText(move.rating if move else "")
+        self.spotlight_grade.setVisible(move is not None)
+        path = rating_icon(move.rating) if move else ""
+        self.spotlight_icon.setVisible(bool(path))
+        self.spotlight_icon.setPixmap(QIcon(str(ROOT / path)).pixmap(24, 24) if path else QPixmap())
+        comment = move.comment if move else ""
+        self.spotlight_comment.setVisible(bool(comment))
+        self.spotlight_comment.setText(comment)
 
     def update_review_panel(self) -> None:
-        self.review_empty.setVisible(not self.recent_moves)
+        self.update_spotlight()
+        self.update_timeline()
+        count = len(self.recent_moves)
+        self.move_summary.setText(f"{count} {'move' if count == 1 else 'moves'}")
+        self.review_empty.setVisible(count == 0)
         if not self.recent_moves:
             self.review.clear()
             return
@@ -498,7 +662,7 @@ class ChustControl(QMainWindow):
             return
         env = QProcessEnvironment.systemEnvironment()
         env.remove("CHUST_POV")
-        env.insert("CHUST_MODE", self.mode.currentData())
+        env.insert("CHUST_MODE", "guide" if self.guiding else "auto")
         env.insert("CHUST_BRILLIANT", "1" if self.brilliant.isChecked() else "0")
         self.overlay.update(guideMode=self.guiding, guide=[])
         preset = self.strength.currentData()
@@ -538,6 +702,7 @@ class ChustControl(QMainWindow):
                 current = self.current_move
                 if current and current.side == "Chust" and str(current.id) == number:
                     current.comment = comment
+                    self.update_spotlight()
                     self.overlay.update(autoComment=comment)
                 continue
             if line.startswith("Guide comment:"):
@@ -570,6 +735,7 @@ class ChustControl(QMainWindow):
                 if move and self.current_move and move == self.current_move.notation.replace(" → ", ""):
                     self.current_move.position = position[2]
                     self.current_move.expected = expected
+                    self.update_timeline()
                     if self.selected_move is self.current_move:
                         self.inspect_selection()
                 if self.selected_move is None:

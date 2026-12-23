@@ -17,6 +17,12 @@ pub struct SearchLine {
     pub moves: Vec<String>,
 }
 
+pub struct BestMove {
+    pub notation: String,
+    pub mate: Option<u32>,
+    pub reply: Option<String>,
+}
+
 impl Stockfish {
     /// Creates a new instance of Stockfish and starts the engine process.
     pub fn new(path: &str) -> Result<Self> {
@@ -170,7 +176,7 @@ impl Stockfish {
         fen: &str,
         depth: u32,
         move_time_ms: Option<u32>,
-    ) -> Result<(String, Option<u32>)> {
+    ) -> Result<BestMove> {
         self.send_command(&format!("position fen {}", fen))?;
         let mut search = format!("go depth {depth}");
         if let Some(ms) = move_time_ms {
@@ -202,19 +208,22 @@ impl Stockfish {
                     reached_depth = Some(reached_depth.unwrap_or(0).max(depth));
                 }
             }
-            if line.starts_with("bestmove") {
+            if let Some(best) = line.strip_prefix("bestmove ") {
                 if let Some(depth) = reached_depth {
                     println!("Stockfish reached depth {depth}");
                 }
-                return line
-                    .split_whitespace()
-                    .nth(1)
+                let mut words = best.split_whitespace();
+                let notation = words
+                    .next()
                     .filter(|move_| is_uci_move(move_))
-                    .map(|m| {
-                        let mate = mate_line.filter(|(first, _)| first == m).map(|(_, n)| n);
-                        (m.to_owned(), mate)
-                    })
-                    .ok_or_else(|| anyhow!("Stockfish returned no legal move"));
+                    .context("Stockfish returned no legal move")?;
+                let reply = if words.next() == Some("ponder") {
+                    words.next().filter(|move_| is_uci_move(move_)).map(str::to_owned)
+                } else {
+                    None
+                };
+                let mate = mate_line.filter(|(first, _)| first == notation).map(|(_, n)| n);
+                return Ok(BestMove { notation: notation.to_owned(), mate, reply });
             }
         }
     }
