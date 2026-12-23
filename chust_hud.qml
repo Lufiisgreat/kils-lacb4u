@@ -10,8 +10,24 @@ Window {
     property string guideComment: ""
     property string autoComment: ""
     readonly property bool suggesting: guide.length === 7
-    readonly property color moveAccent: guideComment.startsWith("CHECKMATE") ? "#ffd278"
-        : guideComment === "BRILLIANT MOVE" ? "#58e1d1" : "#f2f0e6"
+    readonly property color moveAccent: tacticColor(guideComment)
+
+    function tacticColor(comment: string): color {
+        const text = comment.toLowerCase().trim()
+        if (text.startsWith("checkmate")) return "#ffd278"
+        if (text === "brilliant move") return "#58e1d1"
+        if (/^(save |defend |stop |prevent |block check|escape check|capture the checker|only legal move|only move that holds)/.test(text))
+            return "#8fc9ff"
+        if (/^(promote |passed pawn|advance a passed pawn)/.test(text))
+            return "#f0a9cf"
+        if (/^(threatens |skewer|pin |double attack|attack queen|fork |knight fork|pawn fork)/.test(text))
+            return "#c8b5ff"
+        if (/\bcheck\b/.test(text)) return "#ff9e99"
+        if (/^(capture |recapture |trade |en passant)/.test(text)) return "#f3b17c"
+        if (/^(castle |develop |rook to )/.test(text)) return "#b7d6a4"
+        return "#f2f0e6"
+    }
+
     width: guideMode ? Screen.width : 384
     height: guideMode ? Screen.height : content.implicitHeight + 56
     color: "transparent"
@@ -109,35 +125,48 @@ Window {
         width: Math.sqrt(dx * dx + dy * dy)
         transformOrigin: Item.TopLeft
         rotation: Math.atan2(dy, dx) * 180 / Math.PI
-        readonly property real shaft: Math.max(3, Math.min(6, cell * 0.066))
-        readonly property real start: cell * 0.26
-        readonly property real tip: width - cell * 0.08
-        readonly property real wing: cell * 0.255
-
-        component ArrowStroke: ShapePath {
-            capStyle: ShapePath.RoundCap
-            joinStyle: ShapePath.RoundJoin
-            fillColor: "transparent"
-            startX: arrow.start
-            startY: 0
-            PathLine { x: arrow.tip; y: 0 }
-            PathMove { x: arrow.tip - arrow.wing; y: -arrow.wing * 0.65 }
-            PathLine { x: arrow.tip; y: 0 }
-            PathLine { x: arrow.tip - arrow.wing; y: arrow.wing * 0.65 }
-        }
+        readonly property real shaft: Math.max(1.8, Math.min(3.4, cell * 0.045))
+        readonly property real tail: cell * 0.24
+        readonly property real tip: width
+        readonly property real nose: Math.max(1.4, Math.min(2.7, cell * 0.034))
+        readonly property real head: Math.max(7, Math.min(13, cell * 0.17))
+        readonly property real neck: tip - head * 1.65
 
         Shape {
-            width: arrow.width
-            height: arrow.cell
-            antialiasing: true
+            id: arrowShape
+            readonly property real center: arrow.head + 3
+            y: -center
+            width: arrow.width + 2
+            height: center * 2
             preferredRendererType: Shape.CurveRenderer
-            ArrowStroke {
-                strokeColor: "#cb101113"
-                strokeWidth: arrow.shaft + 3
-            }
-            ArrowStroke {
-                strokeColor: hud.moveAccent
-                strokeWidth: arrow.shaft
+            ShapePath {
+                strokeColor: "#ad111217"
+                strokeWidth: 1.35
+                joinStyle: ShapePath.RoundJoin
+                fillColor: hud.moveAccent
+                PathSvg {
+                    path: {
+                        const c = arrowShape.center, w = arrow.shaft, r = arrow.nose
+                        const start = arrow.tail + w, neck = arrow.neck
+                        const h = arrow.head, tip = arrow.tip
+                        return [
+                            "M", start, c - w,
+                            "L", neck - r, c - w,
+                            "Q", neck, c - w, neck, c - w - r,
+                            "L", neck, c - h + r,
+                            "Q", neck, c - h, neck + r, c - h + r / 3,
+                            "L", tip - r, c - r,
+                            "Q", tip + r / 3, c, tip - r, c + r,
+                            "L", neck + r, c + h - r / 3,
+                            "Q", neck, c + h, neck, c + h - r,
+                            "L", neck, c + w + r,
+                            "Q", neck, c + w, neck - r, c + w,
+                            "L", start, c + w,
+                            "A", w, w, 0, 0, 1, start, c - w,
+                            "Z"
+                        ].join(" ")
+                    }
+                }
             }
         }
     }
@@ -241,8 +270,7 @@ Window {
                 wrapMode: Text.Wrap
                 text: hud.autoComment
                 textFormat: Text.PlainText
-                color: text.startsWith("CHECKMATE") ? "#ffca60" :
-                       text === "BRILLIANT MOVE" ? "#57e0ce" : "#b4dfa2"
+                color: hud.tacticColor(text)
                 font.family: "Inter"
                 font.pixelSize: 14
                 font.weight: Font.DemiBold

@@ -49,12 +49,18 @@ fn sound_sacrifice(fen: &str, line: &SearchLine) -> Result<bool> {
     Ok(initial - material(&position, white) >= 200)
 }
 
-pub fn brilliant_candidates(engine: &mut Stockfish, fen: &str, depth: u32) -> Result<Vec<SearchLine>> {
-    let count = board_rules::legal_replies(fen)?.len().min(5);
+pub fn candidate_lines(
+    engine: &mut Stockfish,
+    fen: &str,
+    depth: u32,
+    limit: usize,
+    time_ms: u32,
+) -> Result<Vec<SearchLine>> {
+    let count = board_rules::legal_replies(fen)?.len().min(limit);
     if count < 2 {
         return Ok(Vec::new());
     }
-    let (reached, lines) = engine.review_search(fen, depth, count, None)?;
+    let (reached, lines) = engine.review_search(fen, depth, count, None, time_ms)?;
     if reached < 8 || lines.len() != count {
         return Ok(Vec::new());
     }
@@ -77,11 +83,23 @@ pub fn brilliant_choice(fen: &str, original: &str, lines: &[SearchLine]) -> Resu
     Ok(None)
 }
 
+pub fn only_move_that_holds(lines: &[SearchLine], played: &str) -> bool {
+    let [best, alternative, ..] = lines else {
+        return false;
+    };
+    // A comparable MultiPV iteration must put this move at the top, with
+    // a near-equal or better position and a clearly worse second choice.
+    best.moves.first().is_some_and(|movement| movement == played)
+        && (-50..MATE_SCORE).contains(&best.score)
+        && alternative.score <= -150
+        && best.score - alternative.score >= 125
+}
+
 fn rate(engine: &mut Stockfish, job: &MoveReview) -> Result<&'static str> {
     if engine.legal_moves(&job.fen)?.len() == 1 {
         return Ok("Forced");
     }
-    let (depth, lines) = engine.review_search(&job.fen, job.depth, 2, None)?;
+    let (depth, lines) = engine.review_search(&job.fen, job.depth, 2, None, 450)?;
     ensure!(depth >= 8, "review did not reach depth 8");
     let best = lines.first().context("missing best line")?;
     let second = lines.get(1);
@@ -101,7 +119,7 @@ fn rate(engine: &mut Stockfish, job: &MoveReview) -> Result<&'static str> {
     let score = if let Some(line) = second.filter(|line| line.moves[0] == job.played) {
         line.score
     } else {
-        let (played_depth, forced) = engine.review_search(&job.fen, depth, 1, Some(&job.played))?;
+        let (played_depth, forced) = engine.review_search(&job.fen, depth, 1, Some(&job.played), 450)?;
         ensure!(
             played_depth == depth,
             "move and alternative reached different review depths"

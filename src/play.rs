@@ -76,16 +76,17 @@ pub fn play(
     };
     let is_white_pov = args.pov == crate::arg_parser::Pov::W;
     let prefer_brilliant = std::env::var("CHUST_BRILLIANT").as_deref() == Ok("1");
-    let mut candidate_engine = if prefer_brilliant {
-        match Stockfish::new(stockfish.path()) {
-            Ok(engine) => Some(engine),
-            Err(error) => {
-                eprintln!("Brilliant search unavailable: {error:#}");
-                None
-            }
+    let mut candidate_engine = match Stockfish::new(stockfish.path()) {
+        Ok(engine) => Some(engine),
+        Err(error) => {
+            eprintln!("Candidate analysis unavailable: {error:#}");
+            None
         }
+    };
+    let (candidate_limit, candidate_time) = if prefer_brilliant {
+        (5, 450)
     } else {
-        None
+        (2, stockfish_move_time_ms.unwrap_or(450).min(450))
     };
     let guide = std::env::var("CHUST_MODE").as_deref() == Ok("guide");
     // Guide only observes moves. A unique legal transition needs no extra
@@ -171,6 +172,7 @@ pub fn play(
                 player,
             )?
         };
+        let mut last_capture = None;
         let (frame, mut position) = match next {
             NextTurn::Visible(frame) => (frame, None),
             NextTurn::Reply(frame, played, after) => {
@@ -189,6 +191,7 @@ pub fn play(
                     &played[..2],
                     &played[2..]
                 );
+                last_capture = capture_landing_square(&previous.after_our_move, &played);
                 queue_review(
                     &reviewer,
                     move_id,
@@ -278,7 +281,11 @@ pub fn play(
         // results from this position, after the full main search completes.
         let (primary, candidates) = std::thread::scope(|scope| {
             let worker = candidate_engine.as_mut().map(|engine| {
-                scope.spawn(|| move_review::brilliant_candidates(engine, &engine_fen, stockfish_depth))
+                scope.spawn(|| {
+                    move_review::candidate_lines(
+                        engine, &engine_fen, stockfish_depth, candidate_limit, candidate_time,
+                    )
+                })
             });
             let primary = stockfish.get_best_move(&engine_fen, stockfish_depth, stockfish_move_time_ms);
             let candidates = worker.map(|task| {
@@ -287,16 +294,32 @@ pub fn play(
             (primary, candidates)
         });
         let crate::stockfish::BestMove { notation: best_move, mate, reply } = primary?;
-        let alternative = candidates.filter(|_| mate.is_none()).and_then(|result| {
-            result
-                .and_then(|lines| move_review::brilliant_choice(&engine_fen, &best_move, &lines))
+        let candidates = candidates
+            .and_then(|result| match result {
+                Ok(lines) => Some(lines),
+                Err(error) => {
+                    eprintln!("Candidate analysis skipped: {error:#}");
+                    None
+                }
+            })
+            .unwrap_or_default();
+        let alternative = if prefer_brilliant && mate.is_none() {
+            move_review::brilliant_choice(&engine_fen, &best_move, &candidates)
                 .unwrap_or_else(|error| {
                     eprintln!("Brilliant search skipped: {error:#}");
                     None
                 })
-        });
+        } else {
+            None
+        };
         let brilliant = alternative.is_some();
         let best_move = alternative.unwrap_or(best_move);
+        let evidence = CommentEvidence {
+            mate,
+            reply: reply.as_deref(),
+            last_capture,
+            only_hold: move_review::only_move_that_holds(&candidates, &best_move),
+        };
         let after = board_rules::apply_move(&fen, &best_move)?;
         println!(
             "Move timing: board/turn wait {} ms, Stockfish {} ms.",
@@ -314,7 +337,7 @@ pub fn play(
         let comment = if brilliant {
             "BRILLIANT MOVE".to_owned()
         } else {
-            move_comment(&fen, &after, &best_move, mate, reply.as_deref()).unwrap_or_default()
+            move_comment(&fen, &after, &best_move, evidence).unwrap_or_default()
         };
         if guide {
             println!("Guide comment: {comment}");
@@ -349,7 +372,10 @@ pub fn play(
             let actual_comment = if played == best_move {
                 comment
             } else {
-                move_comment(&fen, &promoted_board, &played, None, None).unwrap_or_default()
+                move_comment(
+                    &fen, &promoted_board, &played,
+                    CommentEvidence { last_capture, ..CommentEvidence::default() },
+                ).unwrap_or_default()
             };
             println!("Move comment: {move_id} {actual_comment}");
             current_board = placement(&promoted_board).to_owned();
@@ -862,24 +888,39 @@ fn read_board(
     Ok((fen, detection))
 }
 
-fn move_comment(
-    before: &str,
-    after: &str,
-    notation: &str,
+fn capture_landing_square(fen: &str, notation: &str) -> Option<cozy_chess::Square> {
+    let board = board_rules::parse(fen).ok()?;
+    let movement = cozy_chess::util::parse_uci_move(&board, notation).ok()?;
+    let capture = board.color_on(movement.to) == Some(!board.side_to_move());
+    let en_passant = board.piece_on(movement.from) == Some(cozy_chess::Piece::Pawn)
+        && movement.from.file() != movement.to.file()
+        && board.piece_on(movement.to).is_none();
+    (capture || en_passant).then_some(movement.to)
+}
+
+#[derive(Default)]
+struct CommentEvidence<'a> {
     mate: Option<u32>,
-    reply: Option<&str>,
-) -> Result<String> {
+    reply: Option<&'a str>,
+    last_capture: Option<cozy_chess::Square>,
+    only_hold: bool,
+}
+
+fn move_comment(before: &str, after: &str, notation: &str, evidence: CommentEvidence<'_>) -> Result<String> {
     use cozy_chess::{GameStatus, Piece, Rank};
 
     let result = board_rules::parse(after)?;
     if result.status() == GameStatus::Won {
         return Ok("CHECKMATE".into());
     }
-    if let Some(distance) = mate.filter(|&n| n >= 2) {
+    if let Some(distance) = evidence.mate.filter(|&n| n >= 2) {
         return Ok(format!("CHECKMATE in {distance}"));
     }
     if result.checkers().is_empty() && !result.generate_moves(|_| true) {
         return Ok("Stalemate · Draw".into());
+    }
+    if evidence.only_hold {
+        return Ok("Only move that holds".into());
     }
     let board = board_rules::parse(before)?;
     let played = cozy_chess::util::parse_uci_move(&board, notation)
@@ -909,11 +950,15 @@ fn move_comment(
     let attacks = piece_attacks(piece, to, occupied, us);
     let targets = attacks & result.colors(enemy) & !result.pieces(Piece::Pawn);
     if piece == Piece::Queen && captured == Some(Piece::Queen)
-        && reply
+        && evidence.reply
             .and_then(|uci| cozy_chess::util::parse_uci_move(&result, uci).ok())
             .is_some_and(|movement| movement.to == to && result.is_legal(movement))
     {
         return Ok(if checking { "Trade queens with check" } else { "Trade queens" }.into());
+    }
+    if let Some(role) = captured.filter(|_| evidence.last_capture == Some(to)) {
+        let name = chess_piece_name(role);
+        return Ok(format!("Recapture {name}{}", if checking { " with check" } else { "" }));
     }
     if let Some(comment) = defensive_comment(&board, &result, played) {
         return Ok(comment);

@@ -93,10 +93,11 @@ impl Stockfish {
         depth: u32,
         candidates: usize,
         only_move: Option<&str>,
+        time_ms: u32,
     ) -> Result<(u32, Vec<SearchLine>)> {
         self.send_command(&format!("setoption name MultiPV value {candidates}"))?;
         self.send_command(&format!("position fen {fen}"))?;
-        let mut command = format!("go depth {depth} movetime 450");
+        let mut command = format!("go depth {depth} movetime {time_ms}");
         if let Some(move_) = only_move {
             command.push_str(&format!(" searchmoves {move_}"));
         }
