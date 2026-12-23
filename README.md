@@ -15,33 +15,34 @@ LACB4U reads the chessboard on your screen and uses Stockfish to choose a move. 
 - **Move review** rates moves from both sides. Select a move in the dashboard to inspect its board position.
 - **Engine settings** offer four strength presets and an optional preference for sound sacrifices close to Stockfish’s best move.
 
-## Set up on KDE Plasma
+## Install on KDE Plasma
 
-The desktop app is configured for KDE Plasma on Wayland and the Anime Chess layout in Sober.
+The installer targets x86-64 Linux with KDE Plasma on Wayland and the Anime
+Chess layout in Sober. Install Rust and Cargo, a C compiler and the XDo
+development library, Python with PySide6 and PyGObject, the Qt 6 KDE LayerShell
+plugin, ImageMagick, Tesseract, and
+[kwin-mcp-cli](https://github.com/isac322/kwin-mcp) at
+`~/.local/bin/kwin-mcp-cli`.
 
-1. Install Rust and Cargo, the XDo development library, Python with PySide6 and PyGObject, the Qt 6 KDE LayerShell plugin, ImageMagick, and Tesseract.
-2. Install [kwin-mcp](https://github.com/isac322/kwin-mcp) and ensure its CLI is at `~/.local/bin/kwin-mcp-cli`.
-3. Clone this repository and build the Rust backend.
+```sh
+curl -fsSL https://raw.githubusercontent.com/Lufiisgreat/kils-lacb4u/main/install.sh | bash
+```
 
-   ```sh
-   git clone https://github.com/Lufiisgreat/kils-lacb4u.git
-   cd kils-lacb4u
-   cargo build --release
-   ```
+The installer runs as your regular user. It builds the app, downloads the
+board model, English OCR data, and Stockfish, and adds **Kil’s LACB4U** to
+the app menu. You can also launch it with `~/.local/bin/kils-lacb4u`.
+Run the install command again to update.
 
-4. Place these runtime files relative to the repository root.
+### Uninstall
 
-   | File | Source |
-   | --- | --- |
-   | `chess_detection.onnx` | [Zai’s chess piece detection releases](https://github.com/Zai-Kun/2d-chess-pieces-detection/releases) |
-   | `eng.traineddata` | [Tesseract English OCR data](https://github.com/tesseract-ocr/tessdata/blob/main/eng.traineddata) |
-   | `stockfish/stockfish-linux-x86-64-universal` | [Stockfish downloads](https://stockfishchess.org/download/) |
+Close the app, then run:
 
-5. Open the desktop app.
+```sh
+~/.local/bin/kils-lacb4u --uninstall
+```
 
-   ```sh
-   python3 chust_control.py
-   ```
+This removes the installed app, its downloaded files, and its launcher.
+Settings and logs are kept.
 
 ## Start a session
 
