@@ -1,3 +1,6 @@
+i vibe coded ts in like 3 days
+
+
 # Kil’s LACB4U
 
 **Local Automated Chess Bot for You**
