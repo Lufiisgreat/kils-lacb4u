@@ -1,5 +1,7 @@
 # Chust
 
+> Based on [Chust](https://github.com/Zai-Kun/chust), the original Rust chessboard detection and gameplay project by [Zai (Zai-Kun)](https://github.com/Zai-Kun). This version builds on Zai’s work with a KDE desktop app, move review, and Guide mode.
+
 **Chust** is a Rust-based tool that leverages machine learning to detect chessboards and pieces from images. It can extract Forsyth-Edwards Notation (FEN) from a chessboard image, mark detected pieces, and even play a game of chess for you as a bot.
 
 
