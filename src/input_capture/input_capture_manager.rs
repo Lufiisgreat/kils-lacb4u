@@ -17,7 +17,9 @@ use imageproc::image;
 use imageproc::image::DynamicImage;
 use imageproc::image::{ImageBuffer, Rgb};
 
-use std::process::{Command, Stdio};
+use std::io::{Read, Write};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 use xcap::Monitor;
 
 const LEFT_BUTTON: u32 = 0x110;
@@ -123,11 +125,62 @@ impl InputCaptureTrait for InputCaptureWayland {
     }
 }
 
+struct ScreenshotStream(Child);
+
+impl ScreenshotStream {
+    fn start(command: &str) -> Result<Self> {
+        let mut parts = command.split_whitespace();
+        let program = parts.next().context("No screenshot stream command provided")?;
+        let child = Command::new(program)
+            .args(parts)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .context("Could not start screenshot stream")?;
+        Ok(Self(child))
+    }
+
+    fn capture(&mut self) -> Result<Option<DynamicImage>> {
+        let input = self.0.stdin.as_mut().context("Screenshot stream input closed")?;
+        input.write_all(b"\n")?;
+        let output = self.0.stdout.as_mut().context("Screenshot stream output closed")?;
+        let mut length = [0; 4];
+        output.read_exact(&mut length)?;
+        let length = u32::from_be_bytes(length) as usize;
+        if length == 0 {
+            return Ok(None);
+        }
+        anyhow::ensure!(length <= 64 * 1024 * 1024, "Screenshot stream frame is too large");
+        let mut bytes = vec![0; length];
+        output.read_exact(&mut bytes)?;
+        image::load_from_memory(&bytes).map(Some).context("Invalid screenshot stream image")
+    }
+}
+
+impl Drop for ScreenshotStream {
+    fn drop(&mut self) {
+        // EOF lets the bridge close its own nested capture process.
+        self.0.stdin.take();
+        self.0.stdout.take();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while matches!(self.0.try_wait(), Ok(None)) {
+            if Instant::now() >= deadline {
+                let _ = self.0.kill();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = self.0.wait();
+    }
+}
+
 pub struct CustomInputCapture {
     input_capture: Option<Box<dyn InputCaptureTrait>>,
 
     custom_screenshot_command: Option<String>,
     custom_click_command: Option<String>,
+    streaming: bool,
+    stream: Option<ScreenshotStream>,
 }
 
 // for when the user wishes to use a custom screenshot/click command
@@ -136,6 +189,7 @@ impl CustomInputCapture {
         input_capture: Option<Box<dyn InputCaptureTrait>>,
         custom_screenshot_command: Option<String>,
         custom_click_command: Option<String>,
+        streaming: bool,
     ) -> Result<Self> {
         if custom_click_command.is_none() && custom_screenshot_command.is_none() {
             return Err(anyhow::anyhow!(
@@ -147,6 +201,8 @@ impl CustomInputCapture {
             input_capture,
             custom_screenshot_command,
             custom_click_command,
+            streaming,
+            stream: None,
         })
     }
 
@@ -184,6 +240,19 @@ impl InputCaptureTrait for CustomInputCapture {
     }
     fn screenshot(&mut self) -> Result<DynamicImage> {
         if let Some(ss_command) = &self.custom_screenshot_command {
+            if self.streaming {
+                if self.stream.is_none() {
+                    self.stream = Some(ScreenshotStream::start(ss_command)?);
+                }
+                return match self.stream.as_mut().unwrap().capture() {
+                    Ok(Some(image)) => Ok(image),
+                    Ok(None) => anyhow::bail!("Screenshot stream could not capture the screen"),
+                    Err(error) => {
+                        self.stream = None;
+                        Err(error).context("Screenshot stream disconnected")
+                    }
+                };
+            }
             let output = Self::execute_command(ss_command, true)?
                 .context("No output from custom screenshot command")?;
             Ok(image::load_from_memory(&output)
@@ -248,12 +317,14 @@ pub fn create_input_capture(
     output_index: usize,
     custom_click_command: Option<String>,
     custom_screenshot_command: Option<String>,
+    streaming: bool,
 ) -> Result<Box<dyn InputCaptureTrait>> {
     if custom_click_command.is_some() && custom_screenshot_command.is_some() {
         return Ok(Box::new(CustomInputCapture::new(
             None,
             custom_screenshot_command,
             custom_click_command,
+            streaming,
         )?));
     }
 
@@ -272,6 +343,7 @@ pub fn create_input_capture(
             Some(input_capture),
             custom_screenshot_command,
             custom_click_command,
+            streaming,
         )?))
     } else {
         Ok(input_capture)

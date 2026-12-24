@@ -1,5 +1,6 @@
 """Wayland global shortcuts through the desktop portal."""
 
+from time import monotonic
 from uuid import uuid4
 
 from PySide6.QtCore import QObject, QTimer, Signal
@@ -11,6 +12,7 @@ REQUEST = "org.freedesktop.portal.Request"
 SESSION = "org.freedesktop.portal.Session"
 
 ACTIONS = (
+    ("switch-to-guide", "Toggle Chust between Auto and Guide", "CTRL+ALT+K"),
     ("toggle-bot", "Start or stop Chust", "CTRL+SHIFT+K"),
     ("toggle-hud", "Show or hide the Chust overlay", "CTRL+ALT+H"),
     ("compact-hud", "Expand or collapse Chust move history", "CTRL+ALT+J"),
@@ -29,7 +31,7 @@ class HudShortcuts(QObject):
         self.session = None
         self.pending = False
         self.subscriptions = set()
-        self.held = set()
+        self.held: dict[str, float] = {}
         self.pump = QTimer(self)
         self.pump.setInterval(30)
         self.pump.timeout.connect(self.dispatch)
@@ -155,11 +157,14 @@ class HudShortcuts(QObject):
         if session != self.session:
             return
         if name == "Activated":
-            if data not in self.held:
-                self.held.add(data)
+            now = monotonic()
+            previous = self.held.get(data)
+            self.held[data] = now
+            # Recover if the compositor missed a release during a focus change.
+            if previous is None or now - previous >= 0.75:
                 self.activated.emit(data)
         elif name == "Deactivated":
-            self.held.discard(data)
+            self.held.pop(data, None)
         else:
             self.report_bindings(data)
 

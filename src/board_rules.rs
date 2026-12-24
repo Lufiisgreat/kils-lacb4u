@@ -1,5 +1,5 @@
 use anyhow::{anyhow, Result};
-use cozy_chess::{util, Board, Piece, Square};
+use cozy_chess::{util, Board};
 
 pub fn parse(fen: &str) -> Result<Board> {
     Board::from_fen(fen, false).map_err(|error| anyhow!("Invalid detected position: {error}"))
@@ -99,44 +99,34 @@ pub fn reply_with_one_bad_square<'a>(
     }
 }
 
-/// Accept a fresh reconstruction only if ownership and material still agree
-/// with the move we sent and a plausible reply. The turn must be checked separately.
-pub fn plausible_recovery(expected: &str, observed: &str) -> bool {
-    let (Ok(expected), Ok(observed)) = (parse(expected), parse(observed)) else {
-        return false;
-    };
-    let opponent = expected.side_to_move();
-    let player = !opponent;
-    if observed.side_to_move() != player {
-        return false;
-    }
-    let our_expected = expected.colors(player).len();
-    let our_observed = observed.colors(player).len();
-    if observed.colors(opponent).len() != expected.colors(opponent).len()
-        || our_observed > our_expected
-        || our_expected - our_observed > 1
-    {
-        return false;
-    }
-    let mut changes = 0;
-    for square in Square::ALL {
-        let expected_piece = expected.piece_on(square);
-        let actual_piece = observed.piece_on(square);
-        let expected_side = expected.color_on(square);
-        let actual_side = observed.color_on(square);
-        if expected_piece == actual_piece && expected_side == actual_side {
+/// Recover only an observed castle when the game began without move history.
+pub fn inferred_castles(fen: &str, rights: &str) -> Vec<(String, String)> {
+    let fields: Vec<_> = fen.split_whitespace().collect();
+    let mut castles = Vec::new();
+    for (right, movement) in [('K', "e1g1"), ('Q', "e1c1"), ('k', "e8g8"), ('q', "e8c8")] {
+        if !rights.contains(right) || fields[2].contains(right)
+            || (fields[1] == "w") != right.is_ascii_uppercase()
+        {
             continue;
         }
-        if expected_piece == actual_piece && expected_side != actual_side {
-            // A replacement capture can legitimately swap two pieces of the same kind.
-            if expected_side != Some(player) || actual_side != Some(opponent) {
-                return false;
-            }
+        let augmented = if fields[2] == "-" { right.to_string() } else { format!("{}{right}", fields[2]) };
+        let mut candidate_fields = fields.clone();
+        candidate_fields[2] = &augmented;
+        let candidate = candidate_fields.join(" ");
+        if let Ok(after) = apply_move(&candidate, movement) {
+            castles.push((movement.to_owned(), after));
         }
-        if expected_piece == Some(Piece::King) && expected_side == Some(player) {
-            return false;
-        }
-        changes += 1;
     }
-    (2..=4).contains(&changes)
+    castles
+}
+
+#[cfg(test)]
+#[test]
+fn recovers_castle_from_logged_midgame_position() {
+    let before = "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQK2R w - - 0 1";
+    let after = "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ1RK1";
+    let replies = inferred_castles(before, "KQ");
+    assert_eq!(matching_reply(&replies, after).unwrap().0, "e1g1");
+    assert!(inferred_castles(before, "").is_empty());
+    assert!(matching_reply(&replies, "r1bqkb1r/pppp1ppp/2n2n2/1B2p3/4P3/5N2/PPPP1PPP/RNBQ2K1").is_none());
 }

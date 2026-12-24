@@ -26,27 +26,18 @@ while true; do
     sleep 2
     continue
   fi
-  turn_state="$(python3 "$chust_root/detect_turn.py" 2>/dev/null || true)"
-  play_now=()
-  if [[ "$turn_state" == your_move ]]; then
-    play_now=(--play-initial-position)
-  elif [[ "$turn_state" != opponent_move ]]; then
-    echo "Waiting for a readable turn indicator; retrying in 2 seconds."
-    sleep 2
-    continue
-  fi
-  echo "[$(date --iso-8601=seconds)] Starting Chust with POV=$chust_pov, turn=$turn_state"
+  echo "[$(date --iso-8601=seconds)] Starting Chust with POV=$chust_pov"
   CHUST_TURN_DETECTOR="$chust_root/detect_turn.py" LD_LIBRARY_PATH="$library_path" "$chust_root/target/release/chust" \
     --pov "$chust_pov" \
     --model-path "$chust_root/chess_detection.onnx" \
     play \
-    --screenshot-command "$chust_root/kwin_bridge.py screenshot" \
+    --screenshot-command "$chust_root/kwin_bridge.py screenshot-stream" --screenshot-stream \
     --click-command "$chust_root/kwin_bridge.py click {x} {y}" \
     --stockfish-path "$chust_root/stockfish/stockfish-linux-x86-64-universal" \
     --stockfish-depth "${CHUST_STOCKFISH_DEPTH:-22}" \
     --stockfish-move-time-ms "${CHUST_STOCKFISH_MOVE_TIME_MS:-1600}" \
-    --screenshot-delay 0.18 \
-    --recheck-after-change "${play_now[@]}"
+    --screenshot-delay 0.12 \
+    --recheck-after-change
   status=$?
   echo "[$(date --iso-8601=seconds)] Chust exited with status $status; retrying in 1 second."
   sleep 1

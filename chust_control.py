@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
@@ -40,13 +41,14 @@ APP_ICON = ROOT / "chust-icon.png"
 STRENGTH_PRESETS = {
     "Fast": (8, 250),
     "Balanced": (14, 750),
-    "Strong": (22, 1600),
+    "Strong": (22, 750),
     "Maximum": (30, 3500),
 }
 MOVE_LINE = re.compile(r"(Playing|Opponent) move: (\d+) ([a-h][1-8] -> [a-h][1-8][qrbn]?)")
 RATING_LINE = re.compile(r"Move rating: (\d+) ([A-Za-z]+(?: [A-Za-z]+)*)")
 RATING_ICONS = {
     "Brilliant": "brilliant",
+    "Book": "book",
     "Great": "great",
     "Best": "best",
     "Excellent": "excellent",
@@ -156,11 +158,16 @@ class ChustControl(QMainWindow):
         self.stop_timeout.timeout.connect(self.kill_if_running)
         self.overlay = DesktopHud(self)
         self.guide_comment = ""
+        self.guide_threats = []
+        self.guide_line = []
+        self.guide_reply = []
+        self.output_decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self.pending_output = ""
         self.recent_moves: list[ReviewedMove] = []
         self.selected_move = None
         self.latest = (OPENING, "", "Starting position")
         self.current_move: ReviewedMove | None = None
+        self.pending_mode: str | None = None
         self.move_run = 0
 
         self.settings = QSettings("Chust", "Control")
@@ -172,6 +179,9 @@ class ChustControl(QMainWindow):
         self.local_toggle = QShortcut("Ctrl+Shift+K", self)
         self.local_toggle.setAutoRepeat(False)
         self.local_toggle.activated.connect(lambda: self.use_shortcut("toggle-bot"))
+        self.local_guide = QShortcut("Ctrl+Alt+K", self)
+        self.local_guide.setAutoRepeat(False)
+        self.local_guide.activated.connect(lambda: self.use_shortcut("switch-to-guide"))
 
     @staticmethod
     def section_label(text: str) -> QLabel:
@@ -300,12 +310,18 @@ class ChustControl(QMainWindow):
         self.update_hud_buttons()
         rail_layout.addWidget(self.hud_button)
         rail_layout.addWidget(self.history_button)
+        self.show_evaluation = QCheckBox("Evaluation bar")
+        self.show_evaluation.setChecked(self.settings.value("show_evaluation", True, type=bool))
+        self.show_evaluation.setToolTip("Show Stockfish’s latest evaluation beside the game board in Auto and Guide modes")
+        self.show_evaluation.toggled.connect(self.set_evaluation_visible)
+        self.set_evaluation_visible(self.show_evaluation.isChecked())
+        rail_layout.addWidget(self.show_evaluation)
         rail_layout.addStretch(1)
         self.shortcut_button = QPushButton("Set up global shortcuts")
         self.shortcut_button.clicked.connect(self.shortcuts.configure)
         self.shortcuts.configuring.connect(lambda pending: self.shortcut_button.setEnabled(not pending))
         rail_layout.addWidget(self.shortcut_button)
-        self.shortcut_info = self.section_label("Ctrl+Shift+K · Start / stop")
+        self.shortcut_info = self.section_label("Ctrl+Shift+K · Start / stop    ·    Ctrl+Alt+K · Switch mode")
         self.shortcut_info.setWordWrap(True)
         rail_layout.addWidget(self.shortcut_info)
 
@@ -475,6 +491,10 @@ class ChustControl(QMainWindow):
         layout.addWidget(main, 1)
         self.setCentralWidget(body)
 
+    def set_evaluation_visible(self, visible: bool) -> None:
+        self.settings.setValue("show_evaluation", visible)
+        self.overlay.update(showEvaluation=visible)
+
     def change_mode(self, _button=None):
         mode = self.modes.checkedButton().property("mode")
         self.guiding = mode == "guide"
@@ -511,9 +531,11 @@ class ChustControl(QMainWindow):
 
     def show_shortcuts(self, bindings: dict) -> None:
         self.local_toggle.setEnabled(not bindings.get("toggle-bot"))
+        self.local_guide.setEnabled(not bindings.get("switch-to-guide"))
         entries = [
             f"{trigger}  {label}" for key, label in (
                 ("toggle-bot", "start/stop"),
+                ("switch-to-guide", "switch mode"),
                 ("toggle-hud", "HUD"),
                 ("compact-hud", "history"),
             )
@@ -529,6 +551,21 @@ class ChustControl(QMainWindow):
         self.append_log(message)
 
     def use_shortcut(self, action: str) -> None:
+        if action == "switch-to-guide":
+            current_mode = self.pending_mode or ("guide" if self.guiding else "auto")
+            next_mode = "auto" if current_mode == "guide" else "guide"
+            state = self.process.state()
+            self.append_log(f"Mode shortcut received · {next_mode.title()}")
+            if state == QProcess.ProcessState.NotRunning:
+                self.select_mode(next_mode)
+                self.detail.setText(f"{next_mode.title()} selected")
+            elif self.pending_mode or self.stop_button.isEnabled():
+                already_switching = self.pending_mode is not None
+                self.pending_mode = next_mode
+                if not already_switching and state == QProcess.ProcessState.Running:
+                    self.stop_bot()
+                self.detail.setText(f"Switching to {next_mode.title()}")
+            return
         if action == "toggle-bot":
             if self.process.state() == QProcess.ProcessState.NotRunning:
                 self.start_bot()
@@ -654,7 +691,7 @@ class ChustControl(QMainWindow):
         if message:
             self.log.appendPlainText(message)
 
-    def start_bot(self) -> None:
+    def start_bot(self, *, keep_history: bool = False) -> None:
         if self.process.state() != QProcess.ProcessState.NotRunning:
             return
         if not LAUNCHER.exists():
@@ -664,7 +701,10 @@ class ChustControl(QMainWindow):
         env.remove("CHUST_POV")
         env.insert("CHUST_MODE", "guide" if self.guiding else "auto")
         env.insert("CHUST_BRILLIANT", "1" if self.brilliant.isChecked() else "0")
-        self.overlay.update(guideMode=self.guiding, guide=[])
+        self.guide_threats = []
+        self.guide_line = []
+        self.guide_reply = []
+        self.overlay.update(guideMode=self.guiding, guide=[], guidePromotion="", guideBounds=[], boardFrame=[], evaluation=[])
         preset = self.strength.currentData()
         depth, ms = STRENGTH_PRESETS[preset]
         env.insert("CHUST_STOCKFISH_DEPTH", str(depth))
@@ -674,16 +714,18 @@ class ChustControl(QMainWindow):
         self.process.setProgram("/usr/bin/setsid")
         self.process.setArguments(["/usr/bin/bash", str(LAUNCHER)])
         self.append_log("Starting launcher with automatic color and turn detection…")
-        self.latest = (OPENING, "", "Looking for a match")
-        self.follow_latest()
+        if not keep_history:
+            self.latest = (OPENING, "", "Looking for a match")
+            self.follow_latest()
+            self.position_title.setText("Looking for a match")
+            self.recent_moves.clear()
+            self.move_run = 0
         self.depth = "—"
-        self.position_title.setText("Looking for a match")
         self.detail.setText("Detecting the board and your side")
         self.engine_info.setText("Waiting for the first search")
-        self.recent_moves.clear()
         self.update_review_panel()
         self.current_move = None
-        self.move_run = 0
+        self.output_decoder.reset()
         self.pending_output = ""
         self.start_button.setEnabled(False)
         self.stop_button.setEnabled(True)
@@ -691,7 +733,9 @@ class ChustControl(QMainWindow):
         self.process.start()
 
     def read_output(self, *, final: bool = False) -> None:
-        self.pending_output += bytes(self.process.readAllStandardOutput()).decode(errors="replace")
+        self.pending_output += self.output_decoder.decode(
+            bytes(self.process.readAllStandardOutput()), final=final
+        )
         lines = self.pending_output.split("\n")
         self.pending_output = "" if final else lines.pop()
         for line in lines:
@@ -705,25 +749,68 @@ class ChustControl(QMainWindow):
                     self.update_spotlight()
                     self.overlay.update(autoComment=comment)
                 continue
+            if line.startswith(("HUD evaluation:", "Guide evaluation:")):
+                if score := re.fullmatch(r"(?:HUD|Guide) evaluation: (cp|mate) (-?\d+)", line):
+                    self.overlay.update(evaluation=[score[1], int(score[2])])
+                continue
+            if line.startswith("Guide reply:"):
+                reply = re.fullmatch(r"Guide reply: forced ([a-h][1-8])([a-h][1-8])[qrbn]? (\S+)", line)
+                if reply:
+                    self.guide_reply = ["reply", reply[1], reply[2], reply[3]]
+                else:
+                    self.guide_reply = []
+                continue
+            if line.startswith("Guide threats:"):
+                self.guide_threats = re.findall(
+                    r"(check|attack):([a-h][1-8])([a-h][1-8])(?::(king|queen|rook|bishop|knight|pawn))?",
+                    line,
+                )
+                continue
+            if line.startswith("Guide line:"):
+                self.guide_line = line.partition(":")[2].split()
+                continue
             if line.startswith("Guide comment:"):
                 self.guide_comment = line.partition(":")[2].strip()
                 continue
-            if line.startswith("Guide: "):
-                _, notation, *geometry = line.split()
-                coords = [int(value) for value in geometry]
-                if coords != self.overlay.state["guide"]:
-                    promotion = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}.get(notation[4:])
-                    instruction = f"{notation[:2]} → {notation[2:4]}"
-                    if promotion:
-                        instruction += f" · Promote to {promotion}"
-                    self.set_status("Your move")
-                    self.detail.setText(f"Suggested move: {instruction}")
-                    self.update_move_hud(guide=coords, guideComment=self.guide_comment,
-                                         detail=f"Suggested: {instruction}")
+            if line == "HUD match ended":
+                self.set_status("Match ended", "#c8c8c8")
+                self.detail.setText("Waiting for the next match")
+                self.overlay.update(guide=[], guidePromotion="", guideBounds=[], boardFrame=[], evaluation=[],
+                                    headline="Match ended", detail="Waiting for the next match")
                 continue
+            if match := re.fullmatch(r"HUD board: ((?:\d+ ){5}\d+)", line):
+                geometry = [int(value) for value in match[1].split()]
+                bounds, frame = geometry[:4], geometry[4:]
+                self.overlay.update(guideBounds=bounds, boardFrame=frame)
+                continue
+            if match := re.fullmatch(
+                r"Guide: ([a-h][1-8][a-h][1-8][qrbn]?) ((?:\d+ ){10}\d+)", line
+            ):
+                notation = match[1]
+                geometry = [int(value) for value in match[2].split()]
+                coords, bounds = geometry[:7], geometry[7:]
+                promotion = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}.get(notation[4:], "")
+                instruction = f"{notation[:2]} → {notation[2:4]}"
+                if promotion:
+                    instruction += f" · Promote to {promotion}"
+                self.set_status("Your move")
+                self.detail.setText(f"Suggested move: {instruction}")
+                self.update_move_hud(guide=coords, guidePromotion=promotion, guideBounds=bounds, boardFrame=coords[5:7],
+                                     guideComment=self.guide_comment, threats=self.guide_threats,
+                                     engineLine=self.guide_line, opponentReply=self.guide_reply,
+                                     detail=f"Suggested: {instruction}")
+                continue
+            if line == "Guide resampling":
+                self.set_status("Checking board", "#c8c8c8")
+                promotion = self.overlay.state.get("guidePromotion")
+                self.overlay.update(guide=[], headline="Checking board",
+                                    detail=f"Promote to {promotion}" if promotion else "Reading the board for your next move")
+                continue
+            if line.startswith(("Error: Lost board:", "Error: Lost the board:", "Error: Lost board during promotion")):
+                self.overlay.update(guide=[], guidePromotion="", guideBounds=[], boardFrame=[], evaluation=[],
+                                    headline="Looking for the board", detail="Waiting for a readable board")
             if line == "Guide hidden":
-                if self.overlay.state["guide"]:
-                    self.overlay.update(guide=[], detail="Checking your move")
+                self.overlay.update(guide=[], guidePromotion="", detail="Checking your move")
                 continue
             position = re.fullmatch(r"(Expected position|Position): (\S+)(?: ([a-h][1-8][a-h][1-8][qrbn]?))?", line)
             if position:
@@ -765,7 +852,7 @@ class ChustControl(QMainWindow):
                     self.position_title.setText(f"Playing as {side}")
                 self.set_status("Running")
                 self.detail.setText(f"Watching the board as {side}.")
-                self.overlay.update(headline=f"Playing as {side}", detail="Checking the board")
+                self.overlay.update(headline=f"Playing as {side}", detail="Checking the board", whiteAtBottom=side == "White")
             elif "Could not read player color" in line:
                 self.set_status("Waiting for match", "#c8c8c8")
                 self.detail.setText("Open a chess match; Chust will detect the board and your side.")
@@ -806,7 +893,10 @@ class ChustControl(QMainWindow):
                 self.overlay.update(detail="Looking for the board")
             elif "Board change is uncertain" in line or "Checking whose turn it is" in line:
                 self.set_status("Checking board", "#c8c8c8")
-                self.overlay.update(detail="Checking what changed")
+                promotion = self.overlay.state.get("guidePromotion")
+                detail = f"Promote to {promotion}" if promotion else "Checking what changed"
+                self.detail.setText(detail)
+                self.overlay.update(detail=detail)
             elif "Board resynced in place" in line:
                 self.set_status("Running")
                 self.overlay.update(detail="Board recovered · choosing a move")
@@ -828,7 +918,8 @@ class ChustControl(QMainWindow):
                 self.current_move = None
                 self.update_move_hud()
                 self.set_status("Reconnecting", "#c8c8c8")
-                self.overlay.update(guide=[], headline="Reconnecting", detail="Looking for the board")
+                self.overlay.update(guide=[], guidePromotion="", guideBounds=[], boardFrame=[], evaluation=[],
+                                    headline="Reconnecting", detail="Looking for the board")
 
     def update_move_hud(self, **changes: object) -> None:
         self.update_review_panel()
@@ -871,6 +962,9 @@ class ChustControl(QMainWindow):
             self.process.kill()
 
     def on_started(self) -> None:
+        if self.pending_mode:
+            self.stop_bot()
+            return
         self.overlay.show()
         self.update_hud_buttons()
         self.append_log("Launcher process started.")
@@ -893,6 +987,18 @@ class ChustControl(QMainWindow):
         self.overlay.hide()
         self.update_hud_buttons()
         self.append_log(f"Launcher stopped (exit {code}).")
+        if self.pending_mode:
+            mode = self.pending_mode
+            self.pending_mode = None
+            self.select_mode(mode)
+            self.start_bot(keep_history=True)
+
+    def select_mode(self, mode: str) -> None:
+        for button in self.modes.buttons():
+            if button.property("mode") == mode:
+                button.setChecked(True)
+                break
+        self.change_mode()
 
     def on_error(self, error: QProcess.ProcessError) -> None:
         self.append_log(f"Launcher error: {error.name}")

@@ -17,17 +17,34 @@ pub struct SearchLine {
     pub moves: Vec<String>,
 }
 
+#[derive(Clone, Copy)]
+pub enum PositionScore {
+    Centipawns(i32),
+    Mate(i32),
+}
+
 pub struct BestMove {
     pub notation: String,
     pub mate: Option<u32>,
     pub reply: Option<String>,
+    pub score: Option<PositionScore>,
+    pub pv: Vec<String>,
 }
 
 impl Stockfish {
     /// Creates a new instance of Stockfish and starts the engine process.
     pub fn new(path: &str) -> Result<Self> {
-        let mut process = Command::new(path)
-            .stdin(Stdio::piped())
+        Self::spawn(path, Command::new(path))
+    }
+
+    pub fn new_background(path: &str) -> Result<Self> {
+        let mut command = Command::new("nice");
+        command.args(["-n", "5", "--", path]);
+        Self::spawn(path, command).or_else(|_| Self::new(path))
+    }
+
+    fn spawn(path: &str, mut command: Command) -> Result<Self> {
+        let mut process = command.stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
@@ -186,20 +203,27 @@ impl Stockfish {
         self.send_command(&search)?;
 
         let mut reached_depth = None;
-        let mut mate_line = None;
+        let mut scored_line = None;
         loop {
             let line = self.read_line()?;
             if let Some(info) = line.strip_prefix("info depth ") {
-                // Only an exact score for the selected principal variation can
-                // justify a mate countdown. Ignore transient search bounds.
+                // Skip transient bounds and associate the score with its first move.
                 if let Some((summary, pv)) = info.split_once(" pv ") {
-                    mate_line = summary.split_once(" score mate ").and_then(|(_, score)| {
-                        if summary.contains("bound") {
-                            return None;
-                        }
-                        let distance = score.split_whitespace().next()?.parse::<u32>().ok()?;
-                        Some((pv.split_whitespace().next()?.to_owned(), distance))
-                    });
+                    if !summary.contains("bound") {
+                        scored_line = summary.split_once(" score ").and_then(|(_, score)| {
+                            let mut fields = score.split_whitespace();
+                            let kind = fields.next()?;
+                            let value = fields.next()?.parse::<i32>().ok()?;
+                            let score = match kind {
+                                "cp" => PositionScore::Centipawns(value),
+                                "mate" if value != 0 => PositionScore::Mate(value),
+                                _ => return None,
+                            };
+                            let moves: Vec<_> = pv.split_whitespace().take_while(|mv| is_uci_move(mv))
+                                .take(7).map(str::to_owned).collect();
+                            (!moves.is_empty()).then_some((moves, score))
+                        });
+                    }
                 }
                 if let Some(depth) = info
                     .split_whitespace()
@@ -223,8 +247,14 @@ impl Stockfish {
                 } else {
                     None
                 };
-                let mate = mate_line.filter(|(first, _)| first == notation).map(|(_, n)| n);
-                return Ok(BestMove { notation: notation.to_owned(), mate, reply });
+                let (pv, score) = scored_line
+                    .filter(|(moves, _)| moves.first().is_some_and(|first| first == notation))
+                    .map_or((Vec::new(), None), |(moves, value)| (moves, Some(value)));
+                let mate = match score {
+                    Some(PositionScore::Mate(distance)) if distance > 0 => Some(distance as u32),
+                    _ => None,
+                };
+                return Ok(BestMove { notation: notation.to_owned(), mate, reply, score, pv });
             }
         }
     }

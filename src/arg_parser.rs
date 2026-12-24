@@ -88,6 +88,11 @@ pub enum Commands {
         #[arg(long)]
         screenshot_command: Option<String>,
 
+        /// Reuse the screenshot process. Send a newline per frame and read a
+        /// big-endian u32 byte count followed by that many encoded image bytes.
+        #[arg(long, requires = "screenshot_command")]
+        screenshot_stream: bool,
+
         /// Specifies a command to simulate a mouse click at given coordinates.
         /// Use `{x}` and `{y}` as placeholders, which Chust replaces with actual coordinates before execution.
         /// Default: `enigo` for Windows, Linux (X11), macOS, and `wlr-virtual-pointer-unstable-v1` for Wayland.

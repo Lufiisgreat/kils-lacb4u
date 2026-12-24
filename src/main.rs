@@ -24,6 +24,7 @@ fn main() -> Result<()> {
     match args.command {
         arg_parser::Commands::Play {
             ref screenshot_command,
+            screenshot_stream,
             ref click_command,
             screenshot_delay,
             ref stockfish_path,
@@ -37,6 +38,7 @@ fn main() -> Result<()> {
                 0,
                 click_command.clone(),
                 screenshot_command.clone(),
+                screenshot_stream,
             )?;
             let stockfish = Stockfish::new(&stockfish_path)?;
 

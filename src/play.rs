@@ -13,16 +13,18 @@ use ndarray::{ArrayBase, IxDyn, OwnedRepr};
 use std::ffi::OsStr;
 use std::io::{Cursor, Write};
 use std::process::{Command, Stdio};
-use std::sync::mpsc::SyncSender;
+use std::sync::{mpsc::SyncSender, Arc};
 use std::time::{Duration, Instant};
 
+const RECOVERY_DELAY: Duration = Duration::from_millis(750);
 const STARTING_BOARD: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
 const STARTING_FEN: &str = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1";
 
 type Detections = ArrayBase<OwnedRepr<f32>, IxDyn>;
 
+#[derive(Clone)]
 struct BoardFrame {
-    image: DynamicImage,
+    image: Arc<DynamicImage>,
     board: String,
     detection: Detections,
 }
@@ -37,13 +39,16 @@ struct OpponentTurn {
     after_our_move: String,
     replies: Vec<(String, String)>,
     sent: Option<SentMove>,
+    inferred_castles: Vec<(String, String)>,
 }
 
 impl OpponentTurn {
-    fn new(after_our_move: String, sent: Option<SentMove>) -> Result<Self> {
+    fn new(after_our_move: String, sent: Option<SentMove>, inferred_rights: &str) -> Result<Self> {
         let replies = legal_replies(&after_our_move)?;
+        let inferred_castles = board_rules::inferred_castles(&after_our_move, inferred_rights);
         Ok(Self {
             after_our_move,
+            inferred_castles,
             replies,
             sent,
         })
@@ -51,10 +56,15 @@ impl OpponentTurn {
 }
 
 enum NextTurn {
+    MatchEnded,
     Visible(BoardFrame),
     Reply(BoardFrame, String, String),
-    Resync(BoardFrame, String),
     Retry(BoardFrame),
+}
+
+enum ManualUpdate {
+    Move(String, String, Option<NextTurn>),
+    Resync(NextTurn),
 }
 
 pub fn play(
@@ -76,18 +86,27 @@ pub fn play(
     };
     let is_white_pov = args.pov == crate::arg_parser::Pov::W;
     let prefer_brilliant = std::env::var("CHUST_BRILLIANT").as_deref() == Ok("1");
-    let mut candidate_engine = match Stockfish::new(stockfish.path()) {
+    let candidate_engine = match Stockfish::new_background(stockfish.path()) {
         Ok(engine) => Some(engine),
         Err(error) => {
             eprintln!("Candidate analysis unavailable: {error:#}");
             None
         }
     };
-    let (candidate_limit, candidate_time) = if prefer_brilliant {
-        (5, 450)
-    } else {
-        (2, stockfish_move_time_ms.unwrap_or(450).min(450))
-    };
+    let candidate_limit = if prefer_brilliant { 5 } else { 2 };
+    let candidate_worker = candidate_engine.map(|mut engine| {
+        let (submit, jobs) = std::sync::mpsc::sync_channel::<(
+            String,
+            std::sync::mpsc::Sender<Result<Vec<crate::stockfish::SearchLine>>>,
+        )>(0);
+        std::thread::spawn(move || {
+            for (fen, result) in jobs {
+                let lines = move_review::candidate_lines(&mut engine, &fen, stockfish_depth, candidate_limit, 450);
+                let _ = result.send(lines);
+            }
+        });
+        submit
+    });
     let guide = std::env::var("CHUST_MODE").as_deref() == Ok("guide");
     // Guide only observes moves. A unique legal transition needs no extra
     // capture before searching, while Auto still confirms before clicking.
@@ -105,6 +124,9 @@ pub fn play(
     };
     let turn_detector = std::env::var_os("CHUST_TURN_DETECTOR");
     let mut tracking = None;
+    let mut inferred_opponent_rights = String::new();
+    let mut first_position = true;
+    let mut last_unverified_board_notice = None;
     let mut saw_skin_color_mismatch = false;
     let screenshot_delay = Duration::from_secs_f32(screenshot_delay);
 
@@ -117,11 +139,18 @@ pub fn play(
         screenshot_delay,
     )?;
     let play_initial_position = if let Some(detector) = turn_detector.as_deref() {
+        let turn_check_started = Instant::now();
         loop {
-            match read_turn(detector, &frame.image) {
-                Some(true) => break true,
-                Some(false) => break false,
-                None => {
+            match read_match_state(detector, &frame.image).as_deref() {
+                Some("your_move") => break true,
+                Some("opponent_move") => break false,
+                Some("match_ended") => {
+                    println!("HUD match ended");
+                    return Ok(());
+                }
+                _ => {
+                    anyhow::ensure!(turn_check_started.elapsed() < Duration::from_secs(3),
+                        "Could not read the turn indicator");
                     println!("Waiting for a readable turn indicator; checking the board again.");
                     frame = wait_for_stable_position(
                         &detection_level,
@@ -141,6 +170,8 @@ pub fn play(
     if is_opening {
         frame.board = STARTING_BOARD.to_owned();
     }
+    let mut hud_board = None;
+    publish_hud_board(&frame, &mut hud_board)?;
     println!("Position: {}", frame.board);
     let mut current_board = frame.board.clone();
     let mut pending = if play_initial_position && (is_white_pov || !is_opening) {
@@ -148,7 +179,7 @@ pub fn play(
         Some(NextTurn::Visible(frame))
     } else {
         if !is_white_pov && is_opening {
-            tracking = Some(OpponentTurn::new(STARTING_FEN.to_owned(), None)?);
+            tracking = Some(OpponentTurn::new(STARTING_FEN.to_owned(), None, "")?);
         }
         println!("Board detected. Waiting for a move...");
         None
@@ -169,12 +200,15 @@ pub fn play(
                 recheck_after_change,
                 tracking.as_ref(),
                 turn_detector.as_deref(),
-                player,
             )?
         };
         let mut last_capture = None;
         let (frame, mut position) = match next {
-            NextTurn::Visible(frame) => (frame, None),
+            NextTurn::MatchEnded => return Ok(()),
+            NextTurn::Visible(frame) => {
+                tracking = None;
+                (frame, None)
+            }
             NextTurn::Reply(frame, played, after) => {
                 let previous = tracking
                     .take()
@@ -200,10 +234,6 @@ pub fn play(
                     review_depth,
                 );
                 (frame, Some(after))
-            }
-            NextTurn::Resync(frame, fen) => {
-                println!("Board resynced in place. Your turn confirmed.");
-                (frame, Some(fen))
             }
             NextTurn::Retry(frame) => {
                 let sent = tracking
@@ -248,6 +278,21 @@ pub fn play(
             position.is_some() || (board.contains('K') && board.contains('k')),
             "Could not establish piece sides. Start Chust from the opening position for custom skins."
         );
+        // Without a legal transition to anchor the position, require both
+        // detection passes to agree on every square and piece color.
+        if position.is_none() && board != STARTING_BOARD {
+            let basic = read_board(&frame.image, chess_detector, is_white_pov, &DetectionLevel::Basic);
+            let refined = read_board(&frame.image, chess_detector, is_white_pov, &DetectionLevel::Refined);
+            if !basic.is_ok_and(|(placement, _)| placement == board)
+                || !refined.is_ok_and(|(placement, _)| placement == board)
+            {
+                notice(&mut last_unverified_board_notice,
+                    "Board change is uncertain; the detection passes disagree. Rechecking before searching.");
+                tracking = None;
+                current_board = board.to_owned();
+                continue;
+            }
+        }
         let fen = position.unwrap_or_else(|| {
             let rights = if board == STARTING_BOARD {
                 "KQkq"
@@ -256,6 +301,23 @@ pub fn play(
             };
             format!("{board} {player} {rights} - 0 1")
         });
+        if first_position && !is_opening {
+            inferred_opponent_rights = if is_white_pov { "kq" } else { "KQ" }.to_owned();
+        }
+        first_position = false;
+        if let Ok(board) = board_rules::parse(&fen) {
+            use cozy_chess::{Color, Piece, Square};
+            let (color, king, short_rook, long_rook) = if is_white_pov {
+                (Color::Black, Square::E8, Square::H8, Square::A8)
+            } else {
+                (Color::White, Square::E1, Square::H1, Square::A1)
+            };
+            inferred_opponent_rights.retain(|right| {
+                let rook = if right.eq_ignore_ascii_case(&'k') { short_rook } else { long_rook };
+                board.king(color) == king && board.piece_on(rook) == Some(Piece::Rook)
+                    && board.color_on(rook) == Some(color)
+            });
+        }
         // Keep the tracked rights for review and apply the user's castling flags to play.
         let mut fields: Vec<_> = fen.split_whitespace().collect();
         let play_rights: String = fields[2]
@@ -275,25 +337,30 @@ pub fn play(
             current_board = board.to_owned();
             continue;
         }
+        if board_rules::parse(&fen)?.status() != cozy_chess::GameStatus::Ongoing {
+            println!("HUD match ended");
+            return Ok(());
+        }
+        publish_hud_board(&frame, &mut hud_board)?;
         println!("Position: {}", placement(&fen));
         let search_started = Instant::now();
-        // Each engine owns its UCI stream and hash table. Compare only
-        // results from this position, after the full main search completes.
-        let (primary, candidates) = std::thread::scope(|scope| {
-            let worker = candidate_engine.as_mut().map(|engine| {
-                scope.spawn(|| {
-                    move_review::candidate_lines(
-                        engine, &engine_fen, stockfish_depth, candidate_limit, candidate_time,
-                    )
-                })
-            });
-            let primary = stockfish.get_best_move(&engine_fen, stockfish_depth, stockfish_move_time_ms);
-            let candidates = worker.map(|task| {
-                task.join().unwrap_or_else(|_| Err(anyhow::anyhow!("Candidate worker stopped")))
-            });
-            (primary, candidates)
+        let candidate_result = candidate_worker.as_ref().and_then(|worker| {
+            let (submit, result) = std::sync::mpsc::channel();
+            worker.try_send((engine_fen.clone(), submit)).ok()?;
+            Some(result)
         });
-        let crate::stockfish::BestMove { notation: best_move, mate, reply } = primary?;
+        let crate::stockfish::BestMove { notation: best_move, mate, reply, score, pv } =
+            stockfish.get_best_move(&engine_fen, stockfish_depth, stockfish_move_time_ms)?;
+        let primary_elapsed = search_started.elapsed();
+        // Use completed candidate analysis, but fall back to the full-strength
+        // primary move if it would take too long to find a brilliant alternative.
+        let candidates = candidate_result.and_then(|result| {
+            if mate.is_some() || !prefer_brilliant {
+                result.try_recv().ok()
+            } else {
+                result.recv_timeout(Duration::from_millis(50)).ok()
+            }
+        });
         let candidates = candidates
             .and_then(|result| match result {
                 Ok(lines) => Some(lines),
@@ -312,7 +379,11 @@ pub fn play(
         } else {
             None
         };
-        let brilliant = alternative.is_some();
+        let chose_alternative = alternative.as_ref().is_some_and(|movement| movement != &best_move);
+        let brilliant = alternative.is_some()
+            || matches!(score, Some(crate::stockfish::PositionScore::Centipawns(value))
+                if pv.first() == Some(&best_move)
+                    && move_review::sound_sacrifice(&engine_fen, value, &pv).unwrap_or(false));
         let best_move = alternative.unwrap_or(best_move);
         let evidence = CommentEvidence {
             mate,
@@ -324,7 +395,7 @@ pub fn play(
         println!(
             "Move timing: board/turn wait {} ms, Stockfish {} ms.",
             search_started.duration_since(wait_started).as_millis(),
-            search_started.elapsed().as_millis()
+            primary_elapsed.as_millis()
         );
         move_id += 1;
         let review_played = |played: String| {
@@ -339,17 +410,52 @@ pub fn play(
         } else {
             move_comment(&fen, &after, &best_move, evidence).unwrap_or_default()
         };
+        use crate::stockfish::PositionScore;
+        let sign = if is_white_pov { 1 } else { -1 };
+        match score {
+            Some(PositionScore::Centipawns(value)) => println!("HUD evaluation: cp {}", value.saturating_mul(sign)),
+            Some(PositionScore::Mate(value)) => println!("HUD evaluation: mate {}", value.saturating_mul(sign)),
+            None => println!("HUD evaluation: unavailable"),
+        }
         if guide {
+            let pv = if chose_alternative {
+                candidates.iter().find(|line| line.moves.first() == Some(&best_move))
+                    .map_or(&[][..], |line| line.moves.as_slice())
+            } else {
+                pv.as_slice()
+            };
+            let threats = guide_threats(&fen, &after, &best_move).unwrap_or_default();
+            let line = if mate.is_some() || !threats.is_empty() || evidence.only_hold || brilliant {
+                guide_continuation(&after, pv)
+            } else {
+                String::new()
+            };
+            let expected_reply = guide_reply(&after);
+            println!("Guide reply: {expected_reply}");
+            println!("Guide threats: {threats}");
+            println!("Guide line: {line}");
             println!("Guide comment: {comment}");
-            let (played, result, reply) = wait_for_manual_move(
+            let (played, result, reply) = match wait_for_manual_move(
                 &frame, &fen, &best_move, is_white_pov, &mut input_capture,
-                chess_detector, &detection_level, screenshot_delay,
-            )?;
+                chess_detector, &detection_level, screenshot_delay, turn_detector.as_deref(),
+                &inferred_opponent_rights,
+            )? {
+                ManualUpdate::Move(played, result, reply) => (played, result, reply),
+                ManualUpdate::Resync(turn) => {
+                    tracking = None;
+                    pending = Some(turn);
+                    continue;
+                }
+            };
             println!("Playing move: {move_id} {} -> {}", &played[..2], &played[2..]);
             current_board = placement(&result).to_owned();
             println!("Position: {current_board} {played}");
             review_played(played);
-            tracking = Some(OpponentTurn::new(result, None)?);
+            if board_rules::parse(&result)?.status() != cozy_chess::GameStatus::Ongoing {
+                println!("HUD match ended");
+                return Ok(());
+            }
+            tracking = Some(OpponentTurn::new(result, None, &inferred_opponent_rights)?);
             pending = reply;
             continue;
         }
@@ -381,7 +487,11 @@ pub fn play(
             current_board = placement(&promoted_board).to_owned();
             println!("Position: {current_board} {played}");
             review_played(played);
-            tracking = Some(OpponentTurn::new(promoted_board, None)?);
+            if board_rules::parse(&promoted_board)?.status() != cozy_chess::GameStatus::Ongoing {
+                println!("HUD match ended");
+                return Ok(());
+            }
+            tracking = Some(OpponentTurn::new(promoted_board, None, &inferred_opponent_rights)?);
             continue;
         }
         println!(
@@ -411,6 +521,7 @@ pub fn play(
                 notation: best_move,
                 retried: false,
             }),
+            &inferred_opponent_rights,
         )?);
     }
 }
@@ -569,6 +680,10 @@ fn queue_review(
     played: String,
     depth: u32,
 ) {
+    if move_review::is_book_move(&fen, &played) {
+        println!("Move rating: {id} Book");
+        return;
+    }
     if reviewer
         .try_send(MoveReview {
             id,
@@ -583,6 +698,34 @@ fn queue_review(
 }
 
 fn read_turn(detector: &OsStr, image: &DynamicImage) -> Option<bool> {
+    match read_match_state(detector, image)?.as_str() {
+        "your_move" => Some(true),
+        "opponent_move" => Some(false),
+        _ => None,
+    }
+}
+
+fn match_ended(
+    detector: Option<&OsStr>,
+    frame: &BoardFrame,
+    last_check: &mut Instant,
+    last_checked_image: &mut Option<std::sync::Weak<DynamicImage>>,
+) -> bool {
+    if last_check.elapsed() < Duration::from_secs(5)
+        || last_checked_image.as_ref().is_some_and(|image| image.ptr_eq(&Arc::downgrade(&frame.image)))
+    {
+        return false;
+    }
+    *last_check = Instant::now();
+    let state = detector.and_then(|detector| read_match_state(detector, &frame.image));
+    if state.is_some() {
+        *last_checked_image = Some(Arc::downgrade(&frame.image));
+    }
+    state.as_deref() == Some("match_ended")
+}
+
+fn read_match_state(detector: &OsStr, image: &DynamicImage) -> Option<String> {
+    let started = Instant::now();
     let mut png = Cursor::new(Vec::new());
     image.write_to(&mut png, ImageFormat::Png).ok()?;
     let mut child = Command::new("python3")
@@ -598,14 +741,13 @@ fn read_turn(detector: &OsStr, image: &DynamicImage) -> Option<bool> {
         .take()
         .is_some_and(|mut stdin| stdin.write_all(png.get_ref()).is_ok());
     let output = child.wait_with_output().ok()?;
+    if std::env::var_os("CHUST_PROFILE").is_some() {
+        eprintln!("Turn timing: OCR {} ms.", started.elapsed().as_millis());
+    }
     if !wrote || !output.status.success() {
         return None;
     }
-    match String::from_utf8_lossy(&output.stdout).trim() {
-        "your_move" => Some(true),
-        "opponent_move" => Some(false),
-        _ => None,
-    }
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_owned())
 }
 
 fn wait_for_stable_position(
@@ -617,8 +759,9 @@ fn wait_for_stable_position(
 ) -> Result<BoardFrame> {
     let mut previous = None;
     let mut last_board = Instant::now();
+    let mut sampler = BoardSampler::default();
     loop {
-        match take_board_frame(
+        match sampler.capture(
             input_capture,
             chess_detector,
             is_white_pov,
@@ -659,16 +802,21 @@ fn wait_for_turn(
     recheck_after_change: bool,
     tracking: Option<&OpponentTurn>,
     turn_detector: Option<&OsStr>,
-    player: &str,
 ) -> Result<NextTurn> {
     let mut last_board = Instant::now();
     let mut confirmed = false;
+    let mut uncertain_since = None;
     let mut last_turn_check = None;
     let mut last_notice = None;
     let mut previous = None;
+    let mut last_match_check = Instant::now();
+    let mut last_checked_image = None;
+    let mut unchanged_frames = 0_u32;
+    let idle_delay = screenshot_delay.saturating_add(Duration::from_millis(20));
+    let mut sampler = BoardSampler::default();
     loop {
-        std::thread::sleep(screenshot_delay);
-        let frame = match take_board_frame(
+        std::thread::sleep(if unchanged_frames >= 4 { idle_delay } else { screenshot_delay });
+        let frame = match sampler.capture(
             input_capture,
             chess_detector,
             is_white_pov,
@@ -681,6 +829,7 @@ fn wait_for_turn(
             }
             Err(error) => {
                 previous = None;
+                unchanged_frames = 0;
                 anyhow::ensure!(
                     last_board.elapsed() < Duration::from_secs(10),
                     "Lost the board: {error}"
@@ -698,25 +847,55 @@ fn wait_for_turn(
             .as_ref()
             .is_some_and(|board: &String| board.eq_ignore_ascii_case(&frame.board));
         previous = Some(frame.board.clone());
+        if shape_repeat && frame.board.eq_ignore_ascii_case(current_board) {
+            unchanged_frames = unchanged_frames.saturating_add(1);
+        } else {
+            unchanged_frames = 0;
+        }
+
+        if shape_repeat {
+            if let Some((played, after)) = tracking.and_then(|turn|
+                matching_reply(&turn.inferred_castles, &frame.board))
+            {
+                println!("Confirmed opponent castle from the observed king and rook positions.");
+                return Ok(NextTurn::Reply(frame, played.clone(), after.clone()));
+            }
+        }
+
+        // Let a verified move start the search before attempting periodic OCR.
+        if let Some((played, after)) = tracking
+            .filter(|_| !frame.board.eq_ignore_ascii_case(current_board))
+            .and_then(|turn| matching_reply(&turn.replies, &frame.board))
+        {
+            if shape_repeat || !recheck_after_change {
+                return Ok(NextTurn::Reply(frame, played.clone(), after.clone()));
+            }
+            continue;
+        }
+
+        if match_ended(turn_detector, &frame, &mut last_match_check, &mut last_checked_image) {
+            println!("HUD match ended");
+            return Ok(NextTurn::MatchEnded);
+        }
 
         if let Some(tracking) = tracking {
             if frame.board.eq_ignore_ascii_case(current_board) {
+                uncertain_since = None;
                 if !confirmed && shape_repeat {
                     if let Some(sent) = &tracking.sent {
                         println!("Position: {current_board} {}", sent.notation);
+                    }
+                    if board_rules::parse(&tracking.after_our_move)?.status() != cozy_chess::GameStatus::Ongoing {
+                        println!("HUD match ended");
+                        return Ok(NextTurn::MatchEnded);
                     }
                     confirmed = true;
                 }
                 continue;
             }
             if shape_repeat && frame.board.eq_ignore_ascii_case(STARTING_BOARD) {
+                println!("HUD match ended");
                 anyhow::bail!("New opening detected; resetting match tracking");
-            }
-            if let Some((played, after)) = matching_reply(&tracking.replies, &frame.board) {
-                if shape_repeat || !recheck_after_change {
-                    return Ok(NextTurn::Reply(frame, played.clone(), after.clone()));
-                }
-                continue;
             }
             if !shape_repeat {
                 continue;
@@ -733,9 +912,6 @@ fn wait_for_turn(
                 );
                 continue;
             }
-            let rebuilt = format!("{} {player} - - 0 1", frame.board);
-            let can_rebuild =
-                exact_repeat && board_rules::plausible_recovery(&tracking.after_our_move, &rebuilt);
             let reply = if rejected {
                 None
             } else {
@@ -745,7 +921,15 @@ fn wait_for_turn(
                     &frame.board,
                 )
             };
-            if !rejected && !can_rebuild && reply.is_none() {
+            if !rejected && reply.is_none() {
+                let since = uncertain_since.get_or_insert_with(Instant::now);
+                if exact_repeat && since.elapsed() >= RECOVERY_DELAY
+                    && is_confirmed_turn(turn_detector, &frame, &mut last_turn_check)
+                {
+                    // Reuse the midgame verification path without restarting the engine.
+                    println!("Rechecking the current position after a tracking mismatch.");
+                    return Ok(NextTurn::Visible(frame));
+                }
                 notice(
                     &mut last_notice,
                     "Board change is uncertain; rechecking without reconnecting.",
@@ -762,7 +946,7 @@ fn wait_for_turn(
                     );
                     Ok(NextTurn::Reply(frame, played.clone(), after.clone()))
                 } else {
-                    Ok(NextTurn::Resync(frame, rebuilt))
+                    unreachable!("missing verified reply")
                 };
             }
             notice(
@@ -801,48 +985,81 @@ fn is_confirmed_turn(
     read_turn(detector, &frame.image) == Some(true)
 }
 
-fn take_board_frame(
-    input_capture: &mut Box<dyn InputCaptureTrait>,
-    chess_detector: &mut ChessDetection,
-    is_white_pov: bool,
-    detection_level: &DetectionLevel,
-    tracking: Option<&OpponentTurn>,
-) -> Result<BoardFrame> {
-    let image = input_capture.screenshot()?;
-    let primary = read_board(&image, chess_detector, is_white_pov, detection_level);
-    let needs_refinement = match &primary {
-        Err(_) => true,
-        Ok((board, _)) => tracking.is_some_and(|tracking| {
-            !board.eq_ignore_ascii_case(placement(&tracking.after_our_move))
-                && matching_reply(&tracking.replies, board).is_none()
-        }),
-    };
-    let reading = if needs_refinement && matches!(detection_level, DetectionLevel::Basic) {
-        match read_board(
-            &image,
-            chess_detector,
-            is_white_pov,
-            &DetectionLevel::Refined,
-        ) {
-            Ok(refined)
-                if primary.is_err()
-                    || tracking.is_some_and(|turn| {
-                        matching_reply(&turn.replies, &refined.0).is_some()
-                    }) =>
-            {
-                Ok(refined)
+#[derive(Default)]
+struct BoardSampler {
+    previous: Option<BoardFrame>,
+}
+
+impl BoardSampler {
+    fn capture(
+        &mut self,
+        input_capture: &mut Box<dyn InputCaptureTrait>,
+        chess_detector: &mut ChessDetection,
+        is_white_pov: bool,
+        detection_level: &DetectionLevel,
+        tracking: Option<&OpponentTurn>,
+    ) -> Result<BoardFrame> {
+        let started = Instant::now();
+        let image = input_capture.screenshot()?;
+        let capture_elapsed = started.elapsed();
+        let detection_started = Instant::now();
+        if let Some(previous) = &self.previous {
+            if image == *previous.image {
+                log_capture_timing(capture_elapsed, detection_started.elapsed(), true);
+                return Ok(previous.clone());
             }
-            _ => primary,
         }
-    } else {
-        primary
-    };
-    let (board, detection) = reading?;
-    Ok(BoardFrame {
-        image,
-        board,
-        detection,
-    })
+        self.previous = None;
+        let primary = read_board(&image, chess_detector, is_white_pov, detection_level);
+        let needs_refinement = match &primary {
+            Err(_) => true,
+            Ok((board, _)) => tracking.is_some_and(|tracking| {
+                !board.eq_ignore_ascii_case(placement(&tracking.after_our_move))
+                    && matching_reply(&tracking.replies, board).is_none()
+            }),
+        };
+        let reading = if needs_refinement && matches!(detection_level, DetectionLevel::Basic) {
+            match read_board(
+                &image,
+                chess_detector,
+                is_white_pov,
+                &DetectionLevel::Refined,
+            ) {
+                Ok(refined)
+                    if primary.is_err()
+                        || tracking.is_some_and(|turn| {
+                            matching_reply(&turn.replies, &refined.0).is_some()
+                                || matching_reply(&turn.inferred_castles, &refined.0).is_some()
+                                || (primary.as_ref().is_ok_and(|(board, _)| {
+                                    !board.eq_ignore_ascii_case(placement(&turn.after_our_move))
+                                        && board_rules::reply_with_one_bad_square(
+                                            &turn.after_our_move, &turn.replies, board,
+                                        ).is_none()
+                                }) && board_rules::reply_with_one_bad_square(
+                                    &turn.after_our_move, &turn.replies, &refined.0,
+                                ).is_some())
+                        }) =>
+                {
+                    Ok(refined)
+                }
+                _ => primary,
+            }
+        } else {
+            primary
+        };
+        log_capture_timing(capture_elapsed, detection_started.elapsed(), false);
+        let (board, detection) = reading?;
+        let frame = BoardFrame { image: Arc::new(image), board, detection };
+        self.previous = Some(frame.clone());
+        Ok(frame)
+    }
+}
+
+fn log_capture_timing(capture: Duration, detection: Duration, cached: bool) {
+    if std::env::var_os("CHUST_PROFILE").is_some() {
+        eprintln!("Board timing: capture {} ms, detection {} ms, cached {cached}.",
+            capture.as_millis(), detection.as_millis());
+    }
 }
 
 fn read_board(
@@ -898,7 +1115,7 @@ fn capture_landing_square(fen: &str, notation: &str) -> Option<cozy_chess::Squar
     (capture || en_passant).then_some(movement.to)
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, Default)]
 struct CommentEvidence<'a> {
     mate: Option<u32>,
     reply: Option<&'a str>,
@@ -1177,17 +1394,130 @@ fn piece_attacks(
     }
 }
 
-fn guide_geometry(frame: &BoardFrame, notation: &str, white: bool) -> Result<[u32; 7]> {
-    let (board, _) = get_best_chessboard_match(&frame.detection).context("Missing guide board")?;
-    let origin = (board[0] as u32, board[1] as u32);
-    let size = ((board[2] + board[3]) / 16.0).round() as u32;
-    let (x, y) = notation_to_positions(origin, size, &notation[..2], white).context("Invalid source")?;
-    let (tx, ty) = notation_to_positions(origin, size, &notation[2..4], white).context("Invalid target")?;
-    Ok([x, y, tx, ty, size, frame.image.width(), frame.image.height()])
+fn guide_threats(before: &str, after: &str, notation: &str) -> Result<String> {
+    use cozy_chess::{util, Piece};
+
+    let result = board_rules::parse(after)?;
+    let enemy = result.side_to_move();
+    let king = result.king(enemy);
+    if !result.checkers().is_empty() {
+        return Ok(result.checkers().into_iter().map(|from| format!("check:{from}{king}:king"))
+            .collect::<Vec<_>>().join(" "));
+    }
+
+    let board = board_rules::parse(before)?;
+    let movement = util::parse_uci_move(&board, notation)
+        .map_err(|_| anyhow::anyhow!("Invalid guide move"))?;
+    let us = board.side_to_move();
+    let from = movement.from;
+    let to = movement.to;
+    let original = board.piece_on(from).context("Missing guide piece")?;
+    // Castling has a special internal destination. Skip it for material threats.
+    if board.color_on(to) == Some(us) {
+        return Ok(String::new());
+    }
+    let piece = movement.promotion.unwrap_or(original);
+    let attacks = piece_attacks(piece, to, result.occupied(), us);
+    let attacks = if result.null_move().is_some_and(|b| b.pinned().has(to)) {
+        attacks & cozy_chess::get_line_rays(to, result.king(us))
+    } else {
+        attacks
+    };
+    let targets = attacks & result.colors(enemy) & !result.pieces(Piece::Pawn);
+    let previous = piece_attacks(original, from, board.occupied(), us);
+    let fresh = targets & !previous;
+    let priority = if targets.len() >= 2 && !fresh.is_empty() {
+        targets
+    } else {
+        let pinned = cozy_chess::get_between_rays(to, king) & result.pinned();
+        fresh & (result.pieces(Piece::Queen) | result.pieces(Piece::Rook) | pinned)
+    };
+    Ok([Piece::Queen, Piece::Rook, Piece::Bishop, Piece::Knight]
+        .into_iter()
+        .flat_map(|role| (priority & result.pieces(role)).into_iter())
+        .take(2)
+        .filter_map(|target| {
+            let role = result.piece_on(target)?;
+            Some(format!("attack:{to}{target}:{}", chess_piece_name(role)))
+        })
+        .collect::<Vec<_>>().join(" "))
 }
 
-fn publish_guide(notation: &str, [x, y, tx, ty, size, width, height]: [u32; 7]) {
-    println!("Guide: {notation} {x} {y} {tx} {ty} {size} {width} {height}");
+fn forced_reply(board: &cozy_chess::Board) -> Option<cozy_chess::Move> {
+    let mut sole_reply = None;
+    let multiple = board.generate_moves(|moves| {
+        for movement in moves {
+            if sole_reply.replace(movement).is_some() {
+                return true;
+            }
+        }
+        false
+    });
+    if multiple { None } else { sole_reply }
+}
+
+fn guide_reply(after: &str) -> String {
+    let Ok(board) = board_rules::parse(after) else {
+        return String::new();
+    };
+    let Some(movement) = forced_reply(&board) else {
+        return String::new();
+    };
+    use cozy_chess::util;
+    format!("forced {} {}", util::display_uci_move(&board, movement),
+        util::display_san_move(&board, movement))
+}
+
+fn guide_continuation(after: &str, pv: &[String]) -> String {
+    let Ok(mut position) = board_rules::parse(after) else {
+        return String::new();
+    };
+    let mut moves = Vec::new();
+    // The recommendation is already shown by the main arrow. Start at the reply.
+    for (index, notation) in pv.iter().skip(1).take(4).enumerate() {
+        let Ok(movement) = cozy_chess::util::parse_uci_move(&position, notation) else {
+            break;
+        };
+        if !position.is_legal(movement) || (index % 2 == 0 && forced_reply(&position) != Some(movement)) {
+            break;
+        }
+        moves.push(cozy_chess::util::display_san_move(&position, movement).to_string());
+        position.play_unchecked(movement);
+    }
+    moves.join(" ")
+}
+
+fn hud_board_bounds(frame: &BoardFrame) -> Result<[u32; 4]> {
+    let (board, _) = get_best_chessboard_match(&frame.detection).context("Missing guide board")?;
+    Ok([board[0] as u32, board[1] as u32, board[2].round() as u32, board[3].round() as u32])
+}
+
+fn publish_hud_board(frame: &BoardFrame, previous: &mut Option<[u32; 6]>) -> Result<()> {
+    let [x, y, w, h] = hud_board_bounds(frame)?;
+    let (width, height) = (frame.image.width(), frame.image.height());
+    let geometry = [x, y, w, h, width, height];
+    if previous.is_none_or(|old| old != geometry) {
+        println!("HUD board: {x} {y} {w} {h} {width} {height}");
+        *previous = Some(geometry);
+    }
+    Ok(())
+}
+
+fn guide_geometry(frame: &BoardFrame, notation: &str, white: bool) -> Result<[u32; 11]> {
+    let [board_x, board_y, board_width, board_height] = hud_board_bounds(frame)?;
+    let origin = (board_x, board_y);
+    let size = ((board_width + board_height) as f32 / 16.0).round() as u32;
+    let (x, y) = notation_to_positions(origin, size, &notation[..2], white).context("Invalid source")?;
+    let (tx, ty) = notation_to_positions(origin, size, &notation[2..4], white).context("Invalid target")?;
+    Ok([
+        x, y, tx, ty, size, frame.image.width(), frame.image.height(),
+        board_x, board_y, board_width, board_height,
+    ])
+}
+
+fn publish_guide(notation: &str, geometry: [u32; 11]) {
+    let [x, y, tx, ty, size, width, height, board_x, board_y, board_width, board_height] = geometry;
+    println!("Guide: {notation} {x} {y} {tx} {ty} {size} {width} {height} {board_x} {board_y} {board_width} {board_height}");
 }
 
 // Only observe in guide mode. A quick opponent reply can arrive between captures.
@@ -1200,71 +1530,104 @@ fn wait_for_manual_move(
     detector: &mut ChessDetection,
     level: &DetectionLevel,
     delay: Duration,
-) -> Result<(String, String, Option<NextTurn>)> {
+    turn_detector: Option<&OsStr>,
+    inferred_opponent_rights: &str,
+) -> Result<ManualUpdate> {
     let choices = legal_replies(fen)?;
     let mut previous = String::new();
+    let mut reply_choices = None;
+    let mut refined_frame = None;
+    let mut refined_reading = None;
     let mut last_read = Instant::now();
     let mut last_matching_board = last_read;
-    let mut uncertain_since = None;
-    let mut recovery_frames = 0;
+    let mut hidden_since = None;
+    let mut last_notice = None;
+    let mut last_turn_check = None;
     let mut marker = guide_geometry(initial, suggestion, white)?;
     publish_guide(suggestion, marker);
-    let mut showing = true;
-    let hide_if_stale = |showing: &mut bool, uncertain_since: &mut Option<Instant>| {
-        if *showing && uncertain_since.get_or_insert_with(Instant::now).elapsed() >= Duration::from_millis(450) {
-            println!("Guide hidden");
-            *showing = false;
-        }
-    };
 
+    let mut last_match_check = Instant::now();
+    let mut last_checked_image = None;
+    let mut sampler = BoardSampler::default();
     loop {
         std::thread::sleep(delay);
-        let frame = match take_board_frame(input, detector, white, level, None) {
+        // The desktop capture includes the HUD. Give a brief drag time to settle,
+        // then remove the stale arrows so recovery can see the underlying squares.
+        if hidden_since.is_none() && last_matching_board.elapsed() >= RECOVERY_DELAY {
+            println!("Guide resampling");
+            hidden_since = Some(Instant::now());
+            previous.clear();
+            continue;
+        }
+        let mut frame = match sampler.capture(input, detector, white, level, None) {
             Ok(frame) => frame,
             Err(error) => {
-                hide_if_stale(&mut showing, &mut uncertain_since);
-                recovery_frames = 0;
                 previous.clear();
                 anyhow::ensure!(last_read.elapsed() < Duration::from_secs(10), "Lost board: {error}");
                 continue;
             }
         };
+        if match_ended(turn_detector, &frame, &mut last_match_check, &mut last_checked_image) {
+            println!("HUD match ended");
+            return Ok(ManualUpdate::Resync(NextTurn::MatchEnded));
+        }
+
         last_read = Instant::now();
-        if frame.board.eq_ignore_ascii_case(placement(fen)) {
-            last_matching_board = last_read;
-            uncertain_since = None;
-            previous.clear();
-            if !showing {
-                recovery_frames += 1;
-                if recovery_frames < 2 {
-                    continue;
+        let exact_repeat = previous == frame.board;
+        let shape_repeat = previous.eq_ignore_ascii_case(&frame.board);
+        previous.clone_from(&frame.board);
+
+        if shape_repeat && !frame.board.eq_ignore_ascii_case(placement(fen)) {
+            if frame.board.eq_ignore_ascii_case(STARTING_BOARD) {
+                println!("HUD match ended");
+                anyhow::bail!("New opening detected; resetting match tracking");
+            }
+            if matches!(level, DetectionLevel::Basic) && matching_reply(&choices, &frame.board).is_none() {
+                let image = Arc::downgrade(&frame.image);
+                if !refined_frame.as_ref().is_some_and(|last| image.ptr_eq(last)) {
+                    refined_reading = read_board(&frame.image, detector, white, &DetectionLevel::Refined).ok();
+                    refined_frame = Some(image);
+                }
+                if let Some((board, detection)) = &refined_reading {
+                    if board.eq_ignore_ascii_case(placement(fen)) || matching_reply(&choices, board).is_some() {
+                        frame.board.clone_from(board);
+                        frame.detection.clone_from(detection);
+                    }
                 }
             }
+        }
+        if frame.board.eq_ignore_ascii_case(placement(fen)) {
+            last_matching_board = last_read;
             let geometry = guide_geometry(&frame, suggestion, white)?;
             // Bounding boxes can wobble slightly even when the board is stationary.
-            if !showing || geometry[5..] != marker[5..]
-                || geometry[..5].iter().zip(marker).any(|(&new, old)| new.abs_diff(old) > 3)
+            if hidden_since.take().is_some() || geometry[5..7] != marker[5..7]
+                || geometry.iter().zip(marker).any(|(&new, old)| new.abs_diff(old) > 3)
             {
                 publish_guide(suggestion, geometry);
                 marker = geometry;
-                showing = true;
             }
             continue;
         }
         if let Some((played, after)) = matching_reply(&choices, &frame.board) {
             println!("Guide hidden");
-            return Ok((played.clone(), after.clone(), None));
+            return Ok(ManualUpdate::Move(played.clone(), after.clone(), None));
         }
-        hide_if_stale(&mut showing, &mut uncertain_since);
-        recovery_frames = 0;
-        if !previous.eq_ignore_ascii_case(&frame.board) {
-            previous = frame.board;
+        if !shape_repeat {
             continue;
         }
+        let replies = match &reply_choices {
+            Some(replies) => replies,
+            None => reply_choices.insert(choices.iter()
+                .map(|(_, after)| {
+                    let mut replies = legal_replies(after)?;
+                    replies.extend(board_rules::inferred_castles(after, inferred_opponent_rights));
+                    Ok(replies)
+                })
+                .collect::<Result<Vec<_>>>()?),
+        };
         let mut found = None;
-        for (played, after) in &choices {
-            let replies = legal_replies(after)?;
-            if let Some((reply, result)) = matching_reply(&replies, &frame.board) {
+        for ((played, after), replies) in choices.iter().zip(replies) {
+            if let Some((reply, result)) = matching_reply(replies, &frame.board) {
                 if found.is_some() {
                     found = None;
                     break;
@@ -1274,13 +1637,16 @@ fn wait_for_manual_move(
         }
         if let Some((played, after, reply, result)) = found {
             println!("Guide hidden");
-            return Ok((played, after, Some(NextTurn::Reply(frame, reply, result))));
+            return Ok(ManualUpdate::Move(played, after, Some(NextTurn::Reply(frame, reply, result))));
         }
-        // A drag or animation can produce two similar incomplete frames.
-        anyhow::ensure!(
-            last_matching_board.elapsed() < Duration::from_secs(2),
-            "Guide position changed, rereading board"
-        );
+        if hidden_since.is_some_and(|since| since.elapsed() >= RECOVERY_DELAY) {
+            if exact_repeat && is_confirmed_turn(turn_detector, &frame, &mut last_turn_check) {
+                println!("Guide hidden");
+                println!("Rechecking the current position after a Guide tracking mismatch.");
+                return Ok(ManualUpdate::Resync(NextTurn::Visible(frame)));
+            }
+            notice(&mut last_notice, "Board change is uncertain; rechecking without reconnecting.");
+        }
     }
 }
 
